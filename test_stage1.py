@@ -113,6 +113,11 @@ class Stage1Tests(unittest.TestCase):
         with patch("flock_app.runner._request", side_effect=[b'{"models":[{"name":"tiny"}]}', json.dumps(response).encode()]):
             with self.assertRaisesRegex(ModelError, "incomplete"):
                 generate("hello", "tiny")
+        response.pop("model")
+        response["done"] = True
+        with patch("flock_app.runner._request", side_effect=[b'{"models":[{"name":"tiny"}]}', json.dumps(response).encode()]):
+            with self.assertRaisesRegex(ModelError, "different model identity"):
+                generate("hello", "tiny")
 
     def test_streamed_chat_chunks_accumulate_and_use_bounded_completion(self) -> None:
         chunks = [
@@ -147,26 +152,48 @@ class Stage1Tests(unittest.TestCase):
     def test_cancellation_is_checked_between_response_chunks(self) -> None:
         class Response:
             status = 200
+            headers = {}
 
             def __init__(self):
                 self.calls = 0
 
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_args):
-                return False
+            def close(self):
+                pass
 
             def read(self, _size):
                 self.calls += 1
                 return b"partial" if self.calls == 1 else b""
 
         response = Response()
+        class Connection:
+            def request(self, *_args, **_kwargs):
+                pass
+            def getresponse(self):
+                return response
+            def close(self):
+                pass
+        connection = Connection()
         checks = iter((False, True))
-        with patch("flock_app.runner._opener") as opener:
-            opener.return_value.open.return_value = response
+        with patch("flock_app.runner.http.client.HTTPConnection", return_value=connection):
             with self.assertRaises(Cancelled):
                 _request("chat", {"model": "tiny"}, lambda: next(checks))
+
+    def test_cancellation_closes_a_cold_request_waiting_for_headers(self) -> None:
+        headers_waiting = threading.Event()
+        closed = threading.Event()
+        class Connection:
+            def request(self, *_args, **_kwargs):
+                headers_waiting.set()
+            def getresponse(self):
+                closed.wait(1)
+                raise ConnectionError("closed while waiting for response headers")
+            def close(self):
+                closed.set()
+        connection = Connection()
+        with patch("flock_app.runner.http.client.HTTPConnection", return_value=connection):
+            with self.assertRaises(Cancelled):
+                _request("chat", {"model": "tiny"}, headers_waiting.is_set)
+        self.assertTrue(closed.is_set())
 
     def test_429_records_retry_after_and_parks_route(self) -> None:
         retry_time = time.time() + 30
