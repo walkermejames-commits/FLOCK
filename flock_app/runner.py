@@ -58,10 +58,19 @@ def _request(path: str, body: dict[str, object] | None, cancel: Callable[[], boo
     req = urllib.request.Request(BASE + path, data=data, headers={"Content-Type": "application/json"}, method="GET" if data is None else "POST")
     deadline = time.monotonic() + (15 if path == "tags" else 180)
     try:
-        with _opener().open(req, timeout=3) as response:
+        # Ollama may spend a while loading a cold model before sending headers.
+        # Give that phase the same explicit bound as the whole chat request;
+        # after headers arrive, shorten socket reads so cancellation is polled.
+        open_timeout = 15 if path == "tags" else 180
+        with _opener().open(req, timeout=open_timeout) as response:
             status = getattr(response, "status", 200)
             if status != 200:
                 raise ModelError(f"Ollama returned HTTP {status}")
+            if path == "chat":
+                try:
+                    response.fp.raw._sock.settimeout(3)
+                except AttributeError:
+                    pass  # Lightweight test doubles need no socket adjustment.
             declared = response.headers.get("Content-Length") if getattr(response, "headers", None) else None
             if declared is not None:
                 try:
@@ -78,7 +87,7 @@ def _request(path: str, body: dict[str, object] | None, cancel: Callable[[], boo
                 if time.monotonic() >= deadline:
                     raise TimeoutError("Ollama request exceeded its time limit")
                 try:
-                    chunk = response.read(65536)
+                    chunk = response.read(4096)
                 except (TimeoutError, socket.timeout):
                     continue
                 if not chunk:
@@ -109,6 +118,8 @@ def _request(path: str, body: dict[str, object] | None, cancel: Callable[[], boo
         raise ModelError(f"Ollama returned HTTP {exc.code}") from exc
     except urllib.error.URLError as exc:
         raise ModelError("Ollama is unreachable at 127.0.0.1:11434") from exc
+    except (TimeoutError, socket.timeout) as exc:
+        raise ModelError("Ollama request timed out; the selected model may still be loading") from exc
 
 
 def list_models() -> list[ModelInfo]:
@@ -139,7 +150,8 @@ def generate(goal: str, model: str, cancel: Callable[[], bool] | None = None) ->
         raise ModelError(f"Exact local model {model!r} is not installed; Flock never pulls models")
     raw = _request("chat", {
         "model": model,
-        "stream": False,
+        "stream": True,
+        "think": False,
         "options": {"num_ctx": 4096, "num_predict": 768},
         "messages": [
             {"role": "system", "content": "Answer the user's request directly. You have no tools. Never claim that you ran code or changed files."},
@@ -149,18 +161,35 @@ def generate(goal: str, model: str, cancel: Callable[[], bool] | None = None) ->
     if cancel and cancel():
         raise Cancelled()
     try:
-        response = json.loads(raw)
+        # stream=True uses Ollama's newline-delimited JSON protocol. Accept a
+        # single JSON object too for compatibility with older local runtimes.
+        records = [json.loads(line) for line in raw.splitlines() if line.strip()]
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise ModelError("Ollama returned malformed chat JSON") from exc
-    if not isinstance(response, dict):
-        raise ModelError("Ollama chat response must be an object")
-    if response.get("model") != model:
-        raise ModelError("Ollama responded with a different model identity")
-    msg = response.get("message")
-    answer = msg.get("content") if isinstance(msg, dict) else None
-    if not isinstance(answer, str) or not answer.strip():
+    if not records or any(not isinstance(record, dict) for record in records):
+        raise ModelError("Ollama chat response must contain JSON objects")
+    answer_parts: list[str] = []
+    completed = False
+    for response in records:
+        response_model = response.get("model")
+        if response_model is not None and response_model != model:
+            raise ModelError("Ollama responded with a different model identity")
+        msg = response.get("message")
+        if msg is not None:
+            if not isinstance(msg, dict):
+                raise ModelError("Ollama returned a malformed chat message")
+            content = msg.get("content", "")
+            if not isinstance(content, str):
+                raise ModelError("Ollama returned malformed answer content")
+            answer_parts.append(content)
+        if response.get("done") is True:
+            if response.get("done_reason") == "length":
+                raise ModelError("Ollama answer was incomplete; resume to retry")
+            completed = True
+    answer = "".join(answer_parts)
+    if not answer.strip():
         raise ModelError("Ollama returned an empty or malformed answer")
-    if response.get("done") is not True or response.get("done_reason") == "length":
+    if not completed:
         raise ModelError("Ollama answer was incomplete; resume to retry")
     return answer
 
