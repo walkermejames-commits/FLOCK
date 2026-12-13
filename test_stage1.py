@@ -114,6 +114,18 @@ class Stage1Tests(unittest.TestCase):
             with self.assertRaisesRegex(ModelError, "incomplete"):
                 generate("hello", "tiny")
 
+    def test_streamed_chat_chunks_accumulate_and_use_bounded_completion(self) -> None:
+        chunks = [
+            {"model": "tiny", "message": {"content": "LOCAL_"}, "done": False},
+            {"model": "tiny", "message": {"content": "OK"}, "done": True, "done_reason": "stop"},
+        ]
+        stream = b"\n".join(json.dumps(chunk).encode() for chunk in chunks)
+        with patch("flock_app.runner._request", side_effect=[b'{"models":[{"name":"tiny"}]}', stream]) as request:
+            self.assertEqual(generate("hello", "tiny"), "LOCAL_OK")
+        payload = request.call_args_list[1].args[1]
+        self.assertIs(payload["stream"], True)
+        self.assertIs(payload["think"], False)
+
     def test_outage_waits_for_model_and_preserves_goal(self) -> None:
         with patch("flock_app.jobs.generate", side_effect=ModelError("Ollama is unreachable")):
             with self.assertRaises(ModelError):
