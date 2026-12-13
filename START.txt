@@ -1,0 +1,21 @@
+Private Studio is a build specification only. The seed saves plain text. Do not use it for private work.
+
+FLOCK   /   Windows quick start
+
+For the full build, open this folder in your coding agent and paste the Launch instruction from FLOCK.md. The remaining stages are prompts for later sessions.
+
+To try the small text-only seed, open PowerShell in the extracted folder. Use Python 3.11+ and a running Ollama with an already downloaded local chat model. For the first trial disconnect the internet and use dummy text. No packages to install.
+
+py -3 -m unittest -v
+py -3 flock.py models
+
+Replace MODEL:TAG below with an exact installed local name.
+
+py -3 flock.py note "Both twins are male." --project novel
+py -3 flock.py ask "The draft calls one twin a sister. What should I check?" --project novel --model MODEL:TAG
+py -3 flock.py list --project novel
+py -3 flock.py resume 1 --project novel
+
+Replace 1 with the printed job number. List shows job number, model, completion flag (1 means complete) and prompt tail. Resume returns a saved answer or retries an unfinished request. Use one process at a time. Linux users can replace py -3 with python3.
+
+The experimental seed sends requests only to loopback, ignores proxies and declines redirects. It cannot verify the server's upstream behaviour. Its name and metadata checks are partial. It uses the latest three project notes and a requested 4096-token window. Long inputs may truncate. It stores plain text in .flock-seed.sqlite3 in your home folder. Close the seed and remove that file to discard seed history. Your model runtime may retain its own records. No file editing, command execution, graph, web UI, peers or cloud integration yet.
