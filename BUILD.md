@@ -16,7 +16,7 @@ Updated: 2026-12-13
 
 | Stage | Status | Evidence |
 | --- | --- | --- |
-| 1: durable answer jobs | Implemented; runtime evidence partial | Stage 1 failure and recovery checks pass. Deterministic simulated job completed and persisted through `queued -> running -> verifying -> done`. Real model answer blocked by the running Ollama server reporting no models. |
+| 1: durable answer jobs | Implemented; local answer verified, locality unverified | Stage 1 failure/recovery checks pass. A real ephemeral `qwen3.5:4b` answer returned `LOCAL_OK` after correcting the Ollama model-store path and cold-start streaming timeout; see Local model recovery below. |
 | 2: bounded inspect/propose/apply | Implemented core; isolation and filesystem race gates partial | Bounded disposable-copy plan/inspect/propose/report loop, persisted budgets, JSON action validation, diff approval binding, exact apply, hash-guarded undo, and multi-file journal recovery are implemented. Fixture and bundle checks pass. See remaining gates below. |
 | 3: cited project memory | Implemented; FTS5 available on this Python SQLite build | Project and visibility scoped nodes/edges, exact source citations, explicit canon confirmation, source invalidation, deletion/index purge, export/rebuild, context receipts and two-hop graph expansion are implemented. Chromatica synthetic demo passes. |
 | 4: CPU and llama.cpp audition | Partial; no installed llama.cpp runtime or safe model fit | Runtime/CPU/architecture inspection, GGUF hash/header inspection, CPU-only loopback launch gate, bounded local streaming adapter, TTFT/rate measurements and measured routing helpers are implemented. Synthetic checks pass; actual generation and benchmark gates are unverified. |
@@ -35,7 +35,7 @@ Updated: 2026-12-13
 - Simulated transcript: `ask` created job 1; output explicitly said `SIMULATED; no model call`; `jobs` showed `done`; `show 1` showed the four states `queued`, `running`, `verifying`, `done` and the saved fixture answer. The demo database is under the OS temp directory, not the application data directory.
 - Tests cover duplicate concurrent claim, saved completion/no re-call (process-restart equivalent), cancellation fencing, cancellation between response chunks, malformed JSON, model identity and completion checks, server outage, mid-stream failure/retry, 429 Retry-After parking and cooldown using an injected clock, and expired-lease reclaim with a new fence.
 - Runtime locality remains unverified. Sensitive persistent jobs are blocked; the only sensitive fixture path is simulated and ephemeral.
-- No actual Ollama inference has run. Doctor measured 1.1 GiB RAM available at the latest check, and the active Ollama API reported no models. Existing D: manifests were not moved or modified. Starting/restarting the runtime or loading a multi-gigabyte model under this memory pressure was not attempted.
+- At the initial Stage 1 check, no Ollama inference had run: the API reported no models and the available-memory snapshot was 1.1 GiB. The later local-model recovery below resolves the model-list issue and records a successful ephemeral answer. No model files were moved or downloaded.
 - The seed and new package tests passed, but complete process-kill and real network mid-stream tests remain unverified; current recovery tests simulate those outcomes.
 
 ## Stage 2 acceptance checks
@@ -63,7 +63,7 @@ Updated: 2026-12-13
 - `py -3 -m unittest -v`: 29 tests, 28 pass, 1 skipped, 0 failures.
 - `py -3 -m compileall -q flock_app fixtures test_stage1.py`: passed.
 - `py -3 -m flock_app --help`: passed.
-- No actual Ollama model request was made. Model storage remains on D:; existing files and the running service were not changed.
+- At the Stage 4 audition check, no actual Ollama model request had been made. The later local-model recovery below records a successful ephemeral answer. Model storage remains on D:.
 
 ## Stage 4 acceptance checks
 
@@ -157,7 +157,7 @@ The active Ollama service still reports no models even though D: contains model 
 - Finish card synthetic novel test produced the same result twice with the model disabled, showed the saved approved decision and next action, and excluded private memory. Browser UI now has the Finish card, Dismiss and Pin for this session. No durable private content is written.
 - Manual HTTP handover acceptance exercised preview, exact digest approval, destination binding, one-use prepare, CSRF, private lockout and zero provider calls. The visible local Connections screen was opened in the in-app browser and shows all four providers and the packet form; no outgoing packet was prepared or copied in that walkthrough.
 - Measured this Windows 11 host (Python 3.12.10): `replay status` startup+SQLite init 0.294 s; active desk working set 82.9 MiB / private bytes 25.6 MiB. These are single snapshots, not sustained benchmarks or a 16 GB/GPU inference result.
-- Release prompt gates still unverified: controlled offline network/DNS capture, ten-minute real idle capture, clean-machine restore/disk-full/interrupted-write matrix, low-memory and missing-model recovery beyond fixtures, physical iPhone/iPad and assistive-technology use, Dell/HP workers, real Ollama generation, actual tailnet/device revocation, image privacy audit, dependency/model licence inventory, and release package/uninstall verification. No system services, firewall, Tailscale, accounts, models or weights were changed.
+- Release prompt gates still unverified: controlled offline network/DNS capture, ten-minute real idle capture, clean-machine restore/disk-full/interrupted-write matrix, low-memory recovery, physical iPhone/iPad and assistive-technology use, Dell/HP workers, actual tailnet/device revocation, image privacy audit, dependency/model licence inventory, and release package/uninstall verification. A local Ollama answer has since been verified below; runtime locality remains unverified. No weights were downloaded or moved.
 - Current work remains Stage 7/release partial. Next executable command: `py -3 -m unittest -v`; next engineering task: implement/verify the remaining release gates that are possible without provisioning accounts, enabling network exposure, installing services, or downloading model weights. Keep incomplete integrations disabled.
 
 ### Release recovery check — SQLite backup/restore
