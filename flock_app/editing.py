@@ -126,12 +126,16 @@ def parse_action(raw: str) -> dict[str, Any]:
     return obj
 
 
-def propose(root: Path | str, project: str, raw_action: str, state_dir: Path | str) -> dict[str, str]:
+def propose(root: Path | str, project: str, raw_action: str, state_dir: Path | str, destination_root: Path | str | None = None) -> dict[str, str]:
     action = parse_action(raw_action)
     relative = action["arguments"]["path"]
     original, _ = read_file(root, relative)
     if digest(original) != action["arguments"]["base_sha256"]:
         raise EditError("Base hash is stale; inspect the file again")
+    destination = Path(destination_root).resolve(strict=True) if destination_root is not None else Path(root).resolve(strict=True)
+    destination_bytes, _ = read_file(destination, relative)
+    if digest(destination_bytes) != digest(original):
+        raise EditError("Destination changed since the disposable copy was created")
     old = action["arguments"]["old"].encode("utf-8")
     if original.count(old) != 1:
         raise EditError("Exact old text must occur once")
@@ -142,7 +146,7 @@ def propose(root: Path | str, project: str, raw_action: str, state_dir: Path | s
     verification = _retry_validator(original, staged)
     if verification.startswith("fail"):
         raise EditError(f"Independent retry_count fixture validator rejected the proposal: {verification}")
-    root_abs = str(Path(root).resolve(strict=True))
+    root_abs = str(destination)
     record = {"id": uuid.uuid4().hex, "project": project, "root": root_abs, "path": relative, "base_sha256": digest(original), "new_sha256": digest(staged), "staged": staged_text, "created_at": time.time(), "step_id": action["step_id"], "expected_observation": action["expected_observation"]}
     approval = hashlib.sha256(json.dumps(record, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     record["approval"] = approval
@@ -152,6 +156,85 @@ def propose(root: Path | str, project: str, raw_action: str, state_dir: Path | s
     before = original.decode("utf-8").splitlines(keepends=True)
     after = staged.decode("utf-8").splitlines(keepends=True)
     return {"id": record["id"], "approval": approval, "diff": "".join(difflib.unified_diff(before, after, fromfile=relative, tofile=relative + " (staged)")), "verification": verification, "original_unchanged": "yes"}
+
+
+def stage_exact(root: Path | str, raw_action: str) -> dict[str, str]:
+    """Apply one exact replacement to a disposable workspace after base-hash validation."""
+    action = parse_action(raw_action)
+    relative = action["arguments"]["path"]
+    path = checked_file(root, relative)
+    before = path.read_bytes()
+    if digest(before) != action["arguments"]["base_sha256"]:
+        raise EditError("Staging copy changed; inspect it again")
+    old = action["arguments"]["old"].encode("utf-8")
+    if before.count(old) != 1:
+        raise EditError("Exact old text must occur once")
+    after = before.replace(old, action["arguments"]["new"].encode("utf-8"), 1)
+    verdict = _retry_validator(before, after)
+    if verdict.startswith("fail"):
+        raise EditError(f"Independent fixture validator rejected staged patch: {verdict}")
+    fd, tmp_name = tempfile.mkstemp(prefix=".flock-stage-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as tmp:
+            tmp.write(after)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        if digest(path.read_bytes()) != action["arguments"]["base_sha256"]:
+            raise EditError("Staging file changed during replacement")
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+    return {"path": relative, "base_sha256": digest(before), "staged_sha256": digest(after), "verification": verdict}
+
+
+def rank_definitions(root: Path | str, query: str, token_budget: int = 1500, max_files: int = 100) -> dict[str, Any]:
+    """Rank Python definitions and callers, accounting for excerpts with a 4-char token estimate."""
+    if token_budget < 100 or token_budget > 20_000:
+        raise EditError("Token budget must be between 100 and 20000")
+    base = Path(root).resolve(strict=True)
+    terms = {part.casefold() for part in re.findall(r"[A-Za-z_][A-Za-z_0-9]*", query) if len(part) > 1}
+    candidates: list[dict[str, Any]] = []
+    omitted_files = omitted_excerpts = scanned = 0
+    for directory, dirs, files in os.walk(base, followlinks=False):
+        dirs[:] = [d for d in dirs if d.casefold() not in IGNORED and not (Path(directory) / d).is_symlink() and not (hasattr(os.path, "isjunction") and os.path.isjunction(Path(directory) / d))]
+        for name in files:
+            rel = (Path(directory) / name).relative_to(base).as_posix()
+            if not rel.lower().endswith(".py") or SECRET_NAMES.search(rel):
+                continue
+            if scanned >= max_files:
+                omitted_files += 1
+                continue
+            scanned += 1
+            try:
+                raw, source = read_file(base, rel)
+                tree = ast.parse(source)
+            except (OSError, UnicodeError, EditError, SyntaxError):
+                omitted_files += 1
+                continue
+            lines = source.splitlines()
+            defs = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+            for node in defs:
+                start, end = node.lineno, node.end_lineno or node.lineno
+                excerpt = "\n".join(lines[start - 1:end])
+                name_parts = {part for word in re.findall(r"[A-Za-z_][A-Za-z_0-9]*", node.name.casefold()) for part in word.split("_") if part}
+                name_score = 8 * len(terms.intersection(name_parts))
+                body_names = {part for word in re.findall(r"[A-Za-z_][A-Za-z_0-9]*", excerpt.casefold()) for part in word.split("_") if part}
+                score = name_score + 2 * len(terms & body_names)
+                if not terms or score:
+                    callers = sum(1 for other in defs if other is not node and any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == node.name for n in ast.walk(other)))
+                    candidates.append({"path": rel, "name": node.name, "kind": "class" if isinstance(node, ast.ClassDef) else "function", "start": start, "end": end, "score": score + callers, "caller_count": callers, "excerpt": excerpt, "file_hash": digest(raw)})
+    candidates.sort(key=lambda item: (-item["score"], item["path"], item["start"]))
+    selected: list[dict[str, Any]] = []
+    used_tokens = 0
+    for item in candidates:
+        cost = max(1, (len(item["excerpt"]) + 3) // 4)
+        if used_tokens + cost > token_budget:
+            omitted_excerpts += 1
+            continue
+        selected.append({**item, "estimated_tokens": cost})
+        used_tokens += cost
+    return {"results": selected, "estimated_tokens": used_tokens, "token_budget": token_budget, "omitted_files": omitted_files, "omitted_excerpts": omitted_excerpts, "scanned_files": scanned}
 
 
 def _retry_validator(original: bytes, proposed: bytes) -> str:
@@ -243,6 +326,129 @@ def undo(proposal_id: str, state_dir: Path | str) -> str:
     return "byte-for-byte undo completed"
 
 
+def _approved_record(root: Path | str, project: str, proposal_id: str, approval: str, state: Path) -> tuple[dict[str, Any], Path, bytes, bytes]:
+    _check_id(proposal_id)
+    record_path = state / "proposals" / f"{proposal_id}.json"
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    expected = record.pop("approval")
+    actual = hashlib.sha256(json.dumps(record, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    record["approval"] = expected
+    if project != record["project"] or str(Path(root).resolve(strict=True)) != record["root"] or approval != expected or actual != expected:
+        raise EditError("Approval does not match this project, destination, proposal, or stored digest")
+    path = checked_file(root, record["path"])
+    original = path.read_bytes()
+    if digest(original) != record["base_sha256"]:
+        raise EditError(f"Original changed after proposal: {record['path']}")
+    after = record["staged"].encode("utf-8")
+    if digest(after) != record["new_sha256"]:
+        raise EditError(f"Staged content hash mismatch: {record['path']}")
+    return record, path, original, after
+
+
+def apply_bundle(root: Path | str, project: str, approvals: list[dict[str, str]], state_dir: Path | str) -> dict[str, Any]:
+    """Apply two or more separately approved file patches under one recoverable journal."""
+    if len(approvals) < 2:
+        raise EditError("Bundle apply requires at least two approved proposals")
+    state = Path(state_dir)
+    entries = []
+    seen: set[str] = set()
+    for item in approvals:
+        if set(item) != {"proposal_id", "approval"} or not all(isinstance(v, str) for v in item.values()):
+            raise EditError("Each bundle approval must contain proposal_id and approval strings")
+        record, path, original, after = _approved_record(root, project, item["proposal_id"], item["approval"], state)
+        if record["path"] in seen:
+            raise EditError("A bundle cannot contain two changes to the same path; rebase them into one proposal")
+        seen.add(record["path"])
+        entries.append({"proposal_id": item["proposal_id"], "path": record["path"], "destination": str(path), "before_sha256": digest(original), "after_sha256": digest(after), "backup": "", "content": record["staged"]})
+    bundle_id = uuid.uuid4().hex
+    backup_dir = state / "backups" / bundle_id
+    backup_dir.mkdir(parents=True, exist_ok=False)
+    bundle_dir = state / "bundles"
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    journal_path = bundle_dir / f"{bundle_id}.json"
+    staged_files: list[tuple[Path, str]] = []
+    for index, entry in enumerate(entries):
+        destination = Path(entry["destination"])
+        backup = backup_dir / f"{index}.bak"
+        original = destination.read_bytes()
+        if digest(original) != entry["before_sha256"]:
+            raise EditError(f"Original changed while preparing bundle: {entry['path']}")
+        backup.write_bytes(original)
+        entry["backup"] = str(backup)
+        fd, temp_name = tempfile.mkstemp(prefix=".flock-bundle-", dir=destination.parent)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(entry["content"].encode("utf-8"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        staged_files.append((destination, temp_name))
+    journal = {"bundle_id": bundle_id, "root": str(Path(root).resolve(strict=True)), "project": project, "state": "prepared", "entries": [{k: v for k, v in e.items() if k != "content"} for e in entries], "time": time.time()}
+    journal_path.write_text(json.dumps(journal, indent=2), encoding="utf-8")
+    replaced: list[dict[str, Any]] = []
+    try:
+        for entry in entries:
+            path = checked_file(root, entry["path"])
+            if digest(path.read_bytes()) != entry["before_sha256"]:
+                raise EditError(f"Original changed immediately before bundle apply: {entry['path']}")
+        for (destination, temp_name), entry in zip(staged_files, entries):
+            os.replace(temp_name, destination)
+            replaced.append(entry)
+        journal["state"] = "applied"
+        journal_path.write_text(json.dumps(journal, indent=2), encoding="utf-8")
+    except BaseException:
+        rollback_ok = True
+        for entry in reversed(replaced):
+            path = Path(entry["destination"])
+            if digest(path.read_bytes()) != entry["after_sha256"]:
+                rollback_ok = False
+                continue
+            _restore_backup(Path(entry["backup"]), path)
+        journal["state"] = "rolled_back" if rollback_ok else "recovery_needed"
+        journal_path.write_text(json.dumps(journal, indent=2), encoding="utf-8")
+        raise
+    finally:
+        for _, temp_name in staged_files:
+            if os.path.exists(temp_name):
+                os.unlink(temp_name)
+    return {"bundle_id": bundle_id, "state": "applied", "files": [{"path": e["path"], "before_sha256": e["before_sha256"], "after_sha256": e["after_sha256"]} for e in entries]}
+
+
+def _restore_backup(backup: Path, destination: Path) -> None:
+    content = backup.read_bytes()
+    fd, tmp_name = tempfile.mkstemp(prefix=".flock-restore-", dir=destination.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_name, destination)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+
+
+def undo_bundle(bundle_id: str, state_dir: Path | str) -> str:
+    _check_id(bundle_id)
+    state = Path(state_dir)
+    journal_path = state / "bundles" / f"{bundle_id}.json"
+    journal = json.loads(journal_path.read_text(encoding="utf-8"))
+    if journal.get("state") != "applied":
+        raise EditError("Bundle is not in applied state")
+    for entry in journal["entries"]:
+        path = checked_file(journal["root"], entry["path"])
+        if digest(path.read_bytes()) != entry["after_sha256"]:
+            raise EditError(f"File changed since bundle apply; refusing bundle undo: {entry['path']}")
+        if digest(Path(entry["backup"]).read_bytes()) != entry["before_sha256"]:
+            raise EditError(f"Bundle backup hash mismatch: {entry['path']}")
+    journal["state"] = "undo_prepared"
+    journal_path.write_text(json.dumps(journal, indent=2), encoding="utf-8")
+    for entry in reversed(journal["entries"]):
+        _restore_backup(Path(entry["backup"]), Path(entry["destination"]))
+    journal["state"] = "undone"
+    journal["undone_at"] = time.time()
+    journal_path.write_text(json.dumps(journal, indent=2), encoding="utf-8")
+    return "bundle undo completed"
+
+
 def _check_id(proposal_id: str) -> None:
     if not re.fullmatch(r"[a-f0-9]{32}", proposal_id):
         raise EditError("Invalid proposal identifier")
@@ -270,4 +476,50 @@ def recover(state_dir: Path | str) -> list[str]:
             continue
         journal_path.write_text(json.dumps(journal, indent=2), encoding="utf-8")
         outcomes.append(f"{journal['proposal_id']}: {outcome}")
+    bundle_dir = state / "bundles"
+    if bundle_dir.exists():
+        for journal_path in sorted(bundle_dir.glob("*.json")):
+            journal = json.loads(journal_path.read_text(encoding="utf-8"))
+            if journal.get("state") not in {"prepared", "undo_prepared"}:
+                continue
+            _check_id(journal.get("bundle_id", ""))
+            current_states: list[str] = []
+            invalid = False
+            for entry in journal.get("entries", []):
+                path = checked_file(journal["root"], entry["path"])
+                current_hash = digest(path.read_bytes())
+                backup = Path(entry["backup"])
+                expected_backup = state / "backups" / journal["bundle_id"] / backup.name
+                if backup.resolve() != expected_backup.resolve() or digest(backup.read_bytes()) != entry["before_sha256"]:
+                    invalid = True
+                    break
+                if current_hash == entry["before_sha256"]:
+                    current_states.append("before")
+                elif current_hash == entry["after_sha256"]:
+                    current_states.append("after")
+                else:
+                    invalid = True
+                    break
+            if invalid:
+                outcomes.append(f"{journal['bundle_id']}: unknown file or backup hash; manual recovery needed")
+                continue
+            if journal["state"] == "prepared":
+                if all(s == "after" for s in current_states):
+                    journal["state"] = "applied"
+                    outcome = "finished multi-file apply journal"
+                else:
+                    for entry, current_state in zip(journal["entries"], current_states):
+                        if current_state == "after":
+                            _restore_backup(Path(entry["backup"]), Path(entry["destination"]))
+                    journal["state"] = "rolled_back" if any(s == "after" for s in current_states) else "not_applied"
+                    outcome = "rolled back interrupted multi-file apply" if any(s == "after" for s in current_states) else "confirmed multi-file apply did not start"
+            else:
+                for entry, current_state in zip(journal["entries"], current_states):
+                    if current_state == "after":
+                        _restore_backup(Path(entry["backup"]), Path(entry["destination"]))
+                journal["state"] = "undone"
+                journal["undone_at"] = time.time()
+                outcome = "finished interrupted multi-file undo"
+            journal_path.write_text(json.dumps(journal, indent=2), encoding="utf-8")
+            outcomes.append(f"{journal['bundle_id']}: {outcome}")
     return outcomes

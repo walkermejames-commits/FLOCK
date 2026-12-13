@@ -1,6 +1,6 @@
 # Flock
 
-Flock is a local agent workshop. This checkout has the Stage 1 durable answer-job runner and a partial Stage 2 inspection and patch-approval workflow. Remaining implementation status and evidence are tracked in `BUILD.md`.
+Flock is a local agent workshop. This checkout has the Stage 1 durable answer-job runner, a bounded Stage 2 inspection and patch-approval workflow, and Stage 3 project-scoped cited memory. Remaining implementation status and evidence are tracked in `BUILD.md`.
 
 ## Requirements
 
@@ -26,6 +26,15 @@ py -3 -m flock_app cancel 1
 py -3 -m flock_app inspect --root C:\path\to\project --path settings.json
 py -3 -m flock_app search retry_count --root C:\path\to\project
 py -3 -m flock_app symbols --root C:\path\to\project --path app.py
+py -3 -m flock_app memory add Chromatica "Atlas and Sol are both men" --status source_observation --source fixtures\chromatica\canon.md --quote "The twin brothers, Atlas and Sol, are both men."
+py -3 -m flock_app memory search Chromatica "twin brothers"
+py -3 -m flock_app memory context Chromatica "record shop" --tokens 3000
+py -3 -m flock_app llama inspect-runtime --binary C:\tools\llama-server.exe --required-isa avx2
+py -3 -m flock_app llama inspect-gguf --model D:\OllamaModels\blobs\sha256-60e05f2100071479f596b964f89f510f057ce397ea22f2833a0cfe029bfc2463
+py -3 -m flock_app llama serve --binary C:\tools\llama-server.exe --model C:\models\model.gguf --required-isa avx2 --threads 4 --context 2048
+py -3 -m flock_app studio preflight
+py -3 -m flock_app desk
+py -3 -m flock_app desk --tailscale-host your-machine.your-tailnet.ts.net
 ```
 
 POSIX shell:
@@ -43,6 +52,15 @@ python3 -m flock_app cancel 1
 python3 -m flock_app inspect --root /path/to/project --path settings.json
 python3 -m flock_app search retry_count --root /path/to/project
 python3 -m flock_app symbols --root /path/to/project --path app.py
+python3 -m flock_app memory add Chromatica "Atlas and Sol are both men" --status source_observation --source fixtures/chromatica/canon.md --quote "The twin brothers, Atlas and Sol, are both men."
+python3 -m flock_app memory search Chromatica "twin brothers"
+python3 -m flock_app memory context Chromatica "record shop" --tokens 3000
+python3 -m flock_app llama inspect-runtime --binary /path/to/llama-server --required-isa avx2
+python3 -m flock_app llama inspect-gguf --model /path/to/model.gguf
+python3 -m flock_app llama serve --binary /path/to/llama-server --model /path/to/model.gguf --required-isa avx2 --threads 4 --context 2048
+python3 -m flock_app studio preflight
+python3 -m flock_app desk
+python3 -m flock_app desk --tailscale-host your-machine.your-tailnet.ts.net
 ```
 
 To test plumbing without making a model call, use `ask "fixture" --model fixture --simulate`. The result is explicitly marked `SIMULATED`. `--ephemeral` keeps prompt and answer in process memory and forfeits crash recovery. Ollama on loopback is labelled upstream-unverified; Ollama may keep its own records. Use `--sensitive` only with the simulated ephemeral fixture until a runtime can prove offline operation.
@@ -50,6 +68,22 @@ To test plumbing without making a model call, use `ask "fixture" --model fixture
 Ollama runs from its existing configuration. Set `OLLAMA_MODELS` before starting Ollama if model files are on another drive. Flock never changes that setting, downloads weights, inherits proxies, follows redirects, or sends prompts anywhere except the fixed loopback Ollama address.
 
 Stage 2 offers bounded project inspection, search and Python AST symbol lookup. Exact patch actions are staged under the Flock application data directory and require the proposal's approval digest before apply. Only the bundled `retry_count: 3 -> 0` JSON fixture has an independent validator; other files are marked for manual review. No arbitrary project tests or shell commands are run. Applied changes have a hash-checked backup, journal, recovery and undo path.
+
+Stage 3 memory is explicitly project- and visibility-scoped. Additions default to suggestions; only `memory confirm` records author-confirmed canon. Cited excerpts carry their source path, SHA-256 and exact quote offsets. `memory rebuild` invalidates changed sources and rebuilds derived search data; `memory forget` removes a node and its search entries. SQLite backups may retain deleted data until those backups are removed. Context receipts reserve output and tool space, show estimates and exclusions, and expand linked context by at most two hops. No embeddings or cross-project retrieval are used.
+
+Stage 4's `llama serve` is an explicit foreground CPU-only worker. Inspect the exact binary and its documented minimum ISA before launching it. Flock checks the binary architecture, current OS-enabled CPU features, GGUF header, model digest, free RAM and fixed safety headroom. A local address cannot verify upstream locality, so sensitive jobs remain blocked until a runtime proves offline behaviour. Never move Ollama blobs or use a server build whose requirements are unknown.
+
+Stage 4A privacy preflight is available with `python -m flock_app studio preflight`. It currently exits blocked because this build cannot prove OS-level isolation. The in-memory image backend is simulation-only; no private or ordinary image generation is enabled yet.
+
+Stage 5's optional desk starts with `python -m flock_app desk`. It binds only `127.0.0.1`, prints a one-session access code in the terminal, and requires that code before showing local jobs. Resume and Stop are explicit actions. Without the optional Tailscale hostname and manual Serve command, phones and other devices cannot reach it. Private Studio remains unavailable from the desk.
+
+The Connections view is manual-only by default. Automated ChatGPT, Grok and Gemini calls are locked because identity, plan eligibility and hard zero-spend limits have not been verified. Manual task handover previews the exact text and binds one-time approval to its digest. Copy and opening the provider site are separate user actions; no provider request is made by Flock. Do not include private writing or credentials.
+
+Stage 7 replay commands are available with `python -m flock_app replay --help`. Case import requires `--opt-in`; cases must be ordinary-scope and credential-free. `replay compare` scores pre-collected output fixtures against opted-in held-out cases and records strict exact-match, tool-call, latency, memory and failure measurements. The bench does not call models. Adoption requires the explicit `--approve` flag and a candidate win without task-type regressions; rollback restores the preceding label. The desk Finish card is deterministic and reads persisted ordinary-scope state without model calls.
+
+Use `python -m flock_app backup create C:\path\on\local\disk\flock.sqlite3` for a consistent SQLite snapshot, and `backup verify PATH` before restore. Restore only after stopping the desk and other Flock processes; it requires both `--app-stopped` and the exact backup SHA-256 printed by `backup verify`. Restore creates a pre-restore snapshot automatically. Backups may retain prior ordinary job content until those backup files are removed.
+
+To prepare an explicitly selected tailnet hostname, pass `--tailscale-host your-machine.your-tailnet.ts.net`. Flock still binds to loopback and prints the exact `tailscale serve --https=443 http://127.0.0.1:PORT` command; it does not run it or change Tailscale configuration. Only run that command if you want to share the ordinary desk over your tailnet. Sign in with the terminal code, and revoke device access in the Tailscale admin console. Private Studio and worker pairing remain unavailable.
 
 ## Seed
 

@@ -9,11 +9,21 @@ import platform
 import sqlite3
 import sys
 import time
+import shutil
+import subprocess
 from pathlib import Path
 
 from . import __version__
+from . import agent as edit_agent
 from . import db as store
 from . import editing
+from . import memory
+from . import llama_cpp
+from . import studio
+from . import connections
+from . import replay
+from . import backups
+from . import web
 from .jobs import JobBusy, cancel, run_job
 from .runner import ModelError, generate, list_models, simulated_answer
 
@@ -72,6 +82,110 @@ def _parser() -> argparse.ArgumentParser:
     undo_parser = sub.add_parser("undo", help="Undo an applied proposal if the file hash is unchanged")
     undo_parser.add_argument("proposal_id")
     sub.add_parser("recover", help="Reconcile interrupted exact-patch journals")
+    edit_start = sub.add_parser("edit-start", help="Start a bounded plan/inspect/propose run in a disposable project copy")
+    edit_start.add_argument("--root", required=True)
+    edit_start.add_argument("--project", required=True)
+    edit_start.add_argument("--goal", required=True)
+    edit_start.add_argument("--model", required=True)
+    edit_start.add_argument("--simulate", action="store_true", help="Use the explicit deterministic retry_count fixture")
+    edit_resume = sub.add_parser("edit-resume", help="Resume a paused bounded edit run")
+    edit_resume.add_argument("run_id")
+    edit_show = sub.add_parser("edit-show", help="Show a saved edit run and its evidence")
+    edit_show.add_argument("run_id")
+    mem = sub.add_parser("memory", help="Manage project-scoped, cited memory")
+    mem_sub = mem.add_subparsers(dest="memory_command", required=True)
+    mem_add = mem_sub.add_parser("add", help="Add a suggestion or source observation")
+    mem_add.add_argument("project")
+    mem_add.add_argument("content")
+    mem_add.add_argument("--kind", default="claim", choices=sorted(memory.KINDS))
+    mem_add.add_argument("--status", default="suggestion", choices=["suggestion", "source_observation", "conflict"])
+    mem_add.add_argument("--scope", default="project")
+    mem_add.add_argument("--sensitivity", default="ordinary", choices=sorted(memory.SENSITIVITIES))
+    mem_add.add_argument("--source")
+    mem_add.add_argument("--quote")
+    mem_search = mem_sub.add_parser("search", help="Search one project and visibility class")
+    mem_search.add_argument("project")
+    mem_search.add_argument("query")
+    mem_search.add_argument("--visibility", default="ordinary", choices=sorted(memory.SENSITIVITIES))
+    mem_search.add_argument("--limit", type=int, default=10)
+    mem_inspect = mem_sub.add_parser("inspect", help="Inspect a visible memory node")
+    mem_inspect.add_argument("project")
+    mem_inspect.add_argument("node_id")
+    mem_inspect.add_argument("--visibility", default="ordinary", choices=sorted(memory.SENSITIVITIES))
+    mem_confirm = mem_sub.add_parser("confirm", help="Promote a claim with explicit author confirmation")
+    mem_confirm.add_argument("project")
+    mem_confirm.add_argument("node_id")
+    mem_correct = mem_sub.add_parser("correct", help="Supersede a claim and add a linked correction")
+    mem_correct.add_argument("project")
+    mem_correct.add_argument("node_id")
+    mem_correct.add_argument("content")
+    mem_forget = mem_sub.add_parser("forget", help="Delete a node and its derived index entry")
+    mem_forget.add_argument("project")
+    mem_forget.add_argument("node_id")
+    mem_export = mem_sub.add_parser("export", help="Export one project as JSON")
+    mem_export.add_argument("project")
+    mem_rebuild = mem_sub.add_parser("rebuild", help="Revalidate citations and rebuild search index")
+    mem_rebuild.add_argument("project")
+    mem_link = mem_sub.add_parser("link", help="Add a directed relationship within one project")
+    mem_link.add_argument("project")
+    mem_link.add_argument("source_id")
+    mem_link.add_argument("target_id")
+    mem_link.add_argument("relation")
+    mem_context = mem_sub.add_parser("context", help="Build a budgeted context receipt")
+    mem_context.add_argument("project")
+    mem_context.add_argument("query")
+    mem_context.add_argument("--visibility", default="ordinary", choices=sorted(memory.SENSITIVITIES))
+    mem_context.add_argument("--tokens", type=int, default=3000)
+    mem_graph = mem_sub.add_parser("graph", help="Expand visible project links by at most two hops")
+    mem_graph.add_argument("project")
+    mem_graph.add_argument("node_id")
+    mem_graph.add_argument("--visibility", default="ordinary", choices=sorted(memory.SENSITIVITIES))
+    llama = sub.add_parser("llama", help="Inspect explicitly selected local llama.cpp files")
+    llama_sub = llama.add_subparsers(dest="llama_command", required=True)
+    runtime_inspect = llama_sub.add_parser("inspect-runtime", help="Inspect binary architecture and CPU ISA without running it")
+    runtime_inspect.add_argument("--binary", required=True)
+    runtime_inspect.add_argument("--required-isa", choices=sorted(llama_cpp.SUPPORTED_ISA))
+    model_inspect = llama_sub.add_parser("inspect-gguf", help="Inspect an existing GGUF header and digest")
+    model_inspect.add_argument("--model", required=True)
+    model_inspect.add_argument("--available-mib", type=int)
+    studio_cmd = sub.add_parser("studio", help="Inspect the fail-closed Private Studio state")
+    studio_sub = studio_cmd.add_subparsers(dest="studio_command", required=True)
+    studio_sub.add_parser("preflight", help="Show actual private-render controls checked by this build")
+    desk = sub.add_parser("desk", help="Run the optional authenticated loopback web desk")
+    desk.add_argument("--port", type=int, default=8765)
+    desk.add_argument("--tailscale-host", help="Accept one named .ts.net HTTPS origin behind a separately enabled Tailscale Serve proxy")
+    sub.add_parser("connections", help="Show provider routes and current spend eligibility")
+    replay_cmd = sub.add_parser("replay", help="Manage opt-in local replay evidence and adoption")
+    replay_sub = replay_cmd.add_subparsers(dest="replay_command", required=True)
+    replay_sub.add_parser("status", help="Show replay cases and active rule label")
+    replay_compare = replay_sub.add_parser("compare", help="Score pre-collected outputs on opted-in held-out cases")
+    replay_compare.add_argument("--label", required=True)
+    replay_compare.add_argument("--baseline-label", required=True)
+    replay_compare.add_argument("--results", required=True, help="Local JSON file with baseline/candidate measurement arrays in held-out case order")
+    replay_add = replay_sub.add_parser("add-case", help="Import one sanitized replay case with explicit opt-in")
+    replay_add.add_argument("case_file")
+    replay_add.add_argument("--opt-in", action="store_true", required=True)
+    replay_adopt = replay_sub.add_parser("adopt", help="Adopt a measured winning run after review")
+    replay_adopt.add_argument("run_id")
+    replay_adopt.add_argument("--approve", action="store_true", required=True)
+    replay_sub.add_parser("rollback", help="Roll back the active replay rule")
+    backup_cmd = sub.add_parser("backup", help="Create, verify or restore a local SQLite snapshot")
+    backup_sub = backup_cmd.add_subparsers(dest="backup_command", required=True)
+    backup_create = backup_sub.add_parser("create", help="Create a new consistent local backup")
+    backup_create.add_argument("destination")
+    backup_verify = backup_sub.add_parser("verify", help="Check integrity and digest of a backup")
+    backup_verify.add_argument("path")
+    backup_restore = backup_sub.add_parser("restore", help="Restore a digest-confirmed backup after stopping Flock")
+    backup_restore.add_argument("path")
+    backup_restore.add_argument("--confirm-sha256", required=True)
+    backup_restore.add_argument("--app-stopped", action="store_true", required=True)
+    llama_serve = llama_sub.add_parser("serve", help="Run one selected GGUF as a foreground CPU-only loopback worker")
+    llama_serve.add_argument("--binary", required=True)
+    llama_serve.add_argument("--model", required=True)
+    llama_serve.add_argument("--required-isa", required=True, choices=sorted(llama_cpp.SUPPORTED_ISA))
+    llama_serve.add_argument("--threads", type=int, required=True)
+    llama_serve.add_argument("--context", type=int, default=4096)
+    llama_serve.add_argument("--port", type=int, default=8080)
     return p
 
 
@@ -95,6 +209,7 @@ def _models() -> int:
 def _doctor() -> int:
     print(f"Flock {__version__} | Python {platform.python_version()} | {platform.system()} {platform.release()}")
     print(f"CPU cores: {os.cpu_count() if os.cpu_count() is not None else 'unknown'}")
+    print(f"CPU architecture: {llama_cpp.host_architecture()} | ISA: {json.dumps(llama_cpp.cpu_features(), sort_keys=True)}")
     try:
         if os.name == "nt":
             import ctypes
@@ -119,7 +234,15 @@ def _doctor() -> int:
             print(f"RAM total: {values.get('MemTotal', 'unknown')} MiB; available: {values.get('MemAvailable', 'unknown')} MiB")
     except (OSError, ValueError, AttributeError):
         print("RAM: unknown (non-elevated query unavailable)")
-    print("GPU: unknown (not measured by Stage 1)")
+    nvidia = shutil.which("nvidia-smi")
+    if nvidia:
+        try:
+            result = subprocess.run([nvidia, "--query-gpu=name,memory.total,memory.free", "--format=csv,noheader"], capture_output=True, text=True, timeout=3, check=True)
+            print(f"NVIDIA GPU: {result.stdout.strip() or 'unknown'}")
+        except (OSError, subprocess.SubprocessError):
+            print("NVIDIA GPU: unknown (query unavailable)")
+    else:
+        print("GPU: unknown (no supported non-elevated query found)")
     print(f"Ollama model directory environment: {os.environ.get('OLLAMA_MODELS', 'unknown')}")
     try:
         models = list_models()
@@ -186,6 +309,178 @@ def main(argv: list[str] | None = None) -> int:
         return _doctor()
     if args.command == "models":
         return _models()
+    if args.command == "connections":
+        print(json.dumps([{
+            "provider": card.provider.value,
+            "state": card.state.value,
+            "account_alias": card.account_alias,
+            "destination": card.destination,
+            "route": card.route,
+            "next_action": card.next_action,
+            "automated_inference": card.automated_inference,
+            "spend_eligible": card.spend_eligible,
+        } for card in connections.ConnectionDesk().cards()], ensure_ascii=False, indent=2))
+        return 0
+    if args.command == "replay":
+        path = _database(args.data_dir)
+        con = store.connect(path)
+        try:
+            replay.ensure_schema(con)
+            if args.replay_command == "status":
+                active = con.execute("SELECT label FROM replay_active WHERE singleton=1").fetchone()[0]
+                cases = con.execute("SELECT COUNT(*) total,COALESCE(SUM(held_out),0) held_out FROM replay_cases WHERE visibility='ordinary' AND opted_in=1").fetchone()
+                print(json.dumps({"active_label": active, "opt_in_cases": cases[0], "held_out_cases": cases[1], "private_cases": 0}, indent=2))
+            elif args.replay_command == "compare":
+                held_out = con.execute("SELECT case_id FROM replay_cases WHERE opted_in=1 AND visibility='ordinary' AND held_out=1 ORDER BY case_id").fetchall()
+                data = json.loads(Path(args.results).read_text(encoding="utf-8"))
+                if not isinstance(data, dict) or set(data) != {"baseline", "candidate"} or any(not isinstance(data[arm], list) or len(data[arm]) != len(held_out) for arm in ("baseline", "candidate")):
+                    raise replay.ReplayError("Results must contain one baseline and candidate measurement per held-out case, in case-id order")
+                arms = {}
+                for arm in ("baseline", "candidate"):
+                    arms[arm] = []
+                    for item in data[arm]:
+                        if not isinstance(item, dict) or not isinstance(item.get("output"), str):
+                            raise replay.ReplayError("Each measurement needs text output and optional numeric counters")
+                        arms[arm].append(replay.Measurement(item["output"], int(item.get("tool_calls", 0)), int(item.get("latency_ms", 0)), item.get("peak_memory_bytes"), int(item.get("failed_attempts", 0))))
+                cursors = {arm: 0 for arm in arms}
+                def runner(arm: str):
+                    def next_measurement(_input: str) -> replay.Measurement:
+                        index = cursors[arm]
+                        cursors[arm] += 1
+                        return arms[arm][index]
+                    return next_measurement
+                result = replay.compare(con, args.label, args.baseline_label, runner("baseline"), runner("candidate"))
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            elif args.replay_command == "add-case":
+                data = json.loads(Path(args.case_file).read_text(encoding="utf-8"))
+                case = replay.Case(case_id=data["case_id"], task_type=data["task_type"], input_text=data["input_text"], expected_output=data["expected_output"], opted_in=True, visibility=data.get("visibility", "ordinary"), private=bool(data.get("private", False)), held_out=bool(data.get("held_out", False)))
+                replay.add_case(con, case)
+                print(f"Opt-in replay case {case.case_id} stored locally; private cases remain excluded.")
+            elif args.replay_command == "adopt":
+                print(f"Active replay rule: {replay.adopt(con, args.run_id, approve=True)}")
+            else:
+                print(f"Rolled back to: {replay.rollback(con)}")
+            return 0
+        except (replay.ReplayError, OSError, KeyError, TypeError, json.JSONDecodeError, sqlite3.Error) as exc:
+            print(f"Replay operation stopped: {exc}", file=sys.stderr)
+            return 2
+        finally:
+            con.close()
+    if args.command == "backup":
+        target = _database(args.data_dir)
+        try:
+            if args.backup_command == "create":
+                result = backups.create(target, args.destination)
+            elif args.backup_command == "verify":
+                result = backups.verify(args.path)
+            else:
+                result = backups.restore(args.path, target, confirm_sha256=args.confirm_sha256)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+        except (backups.BackupError, OSError, sqlite3.Error) as exc:
+            print(f"Backup operation stopped: {exc}", file=sys.stderr)
+            return 2
+    if args.command in {"edit-start", "edit-resume", "edit-show"}:
+        path = _database(args.data_dir)
+        state_dir = path.parent
+        try:
+            if args.command == "edit-start":
+                run_id, copied, omitted = edit_agent.create_run(path, args.root, args.project, args.goal, args.model, state_dir, args.simulate)
+                print(f"Edit run {run_id} | copied_files={copied} | omitted_files={omitted} | {'SIMULATED' if args.simulate else 'Ollama locality unverified'}")
+                result = edit_agent.run_agent(path, run_id, state_dir)
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+                return 0 if result.get("state") == "done" else 2
+            con = store.connect(path)
+            edit_agent.ensure_schema(con)
+            try:
+                row = con.execute("SELECT * FROM agent_runs WHERE id=?", (args.run_id,)).fetchone()
+                if row is None:
+                    print(f"Unknown edit run {args.run_id}", file=sys.stderr)
+                    return 2
+                if args.command == "edit-show":
+                    print(json.dumps({k: row[k] for k in row.keys() if k not in {"lease_token"}}, ensure_ascii=False, indent=2))
+                    for step in con.execute("SELECT sequence,action_json,observation,progress,time FROM agent_steps WHERE run_id=? ORDER BY sequence", (args.run_id,)):
+                        print(json.dumps(dict(step), ensure_ascii=False))
+                    return 0
+            finally:
+                con.close()
+            result = edit_agent.run_agent(path, args.run_id, state_dir)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0 if result.get("state") == "done" else 2
+        except (edit_agent.AgentError, edit_agent.BusyRun, editing.EditError, OSError, ValueError) as exc:
+            print(f"Edit run stopped: {exc}", file=sys.stderr)
+            return 2
+    if args.command == "memory":
+        path = _database(args.data_dir)
+        con = store.connect(path)
+        try:
+            memory.ensure_schema(con)
+            with store.transaction(con):
+                command = args.memory_command
+                if command == "add":
+                    source_text = Path(args.source).read_text(encoding="utf-8") if args.source else None
+                    result = memory.add(con, args.project, args.content, kind=args.kind, status=args.status, scope=args.scope, sensitivity=args.sensitivity, source_path=str(Path(args.source).resolve()) if args.source else None, source_text=source_text, quote=args.quote)
+                    print(json.dumps(result, ensure_ascii=False, indent=2))
+                elif command == "search":
+                    print(json.dumps(memory.search(con, args.project, args.query, visibility=args.visibility, limit=args.limit), ensure_ascii=False, indent=2))
+                elif command == "inspect":
+                    print(json.dumps(memory.inspect(con, args.project, args.node_id, args.visibility), ensure_ascii=False, indent=2))
+                elif command == "confirm":
+                    memory.confirm(con, args.project, args.node_id)
+                    print("Author-confirmed canon recorded.")
+                elif command == "correct":
+                    print(json.dumps({"correction_id": memory.correct(con, args.project, args.node_id, args.content)}, indent=2))
+                elif command == "forget":
+                    memory.forget(con, args.project, args.node_id)
+                    print("Forgotten. Backups may retain earlier database copies until those backups expire or are removed.")
+                elif command == "export":
+                    print(json.dumps(memory.export_project(con, args.project), ensure_ascii=False, indent=2))
+                elif command == "rebuild":
+                    print(json.dumps(memory.rebuild(con, args.project), ensure_ascii=False, indent=2))
+                elif command == "link":
+                    print(json.dumps({"edge_id": memory.link(con, args.project, args.source_id, args.target_id, args.relation)}, indent=2))
+                elif command == "context":
+                    print(json.dumps(memory.context_receipt(con, args.project, args.query, visibility=args.visibility, token_budget=args.tokens), ensure_ascii=False, indent=2))
+                elif command == "graph":
+                    print(json.dumps(memory.graph_expand(con, args.project, args.node_id, visibility=args.visibility), ensure_ascii=False, indent=2))
+            return 0
+        except (memory.MemoryError, OSError, UnicodeError, sqlite3.Error, ValueError) as exc:
+            print(f"Memory operation stopped: {exc}", file=sys.stderr)
+            return 2
+        finally:
+            con.close()
+    if args.command == "llama":
+        try:
+            if args.llama_command == "inspect-runtime":
+                print(json.dumps(llama_cpp.inspect_runtime(args.binary, args.required_isa), ensure_ascii=False, indent=2))
+            elif args.llama_command == "inspect-gguf":
+                available = args.available_mib * 1024**2 if args.available_mib is not None else llama_cpp.available_ram_bytes()
+                print(json.dumps(llama_cpp.inspect_gguf(args.model, available_memory_bytes=available), ensure_ascii=False, indent=2))
+            elif args.llama_command == "serve":
+                process = llama_cpp.launch_cpu_server(args.binary, args.model, required_isa=args.required_isa, threads=args.threads, context=args.context, port=args.port)
+                print(f"CPU-only llama.cpp server listening on 127.0.0.1:{args.port}; upstream locality remains unverified. Press Ctrl+C to stop.", flush=True)
+                try:
+                    return process.wait()
+                except KeyboardInterrupt:
+                    process.terminate()
+                    process.wait(timeout=10)
+                    return 130
+            return 0
+        except (llama_cpp.RuntimeError, OSError, ValueError) as exc:
+            print(f"llama.cpp inspection stopped: {exc}", file=sys.stderr)
+            return 2
+    if args.command == "studio":
+        if args.studio_command == "preflight":
+            result = studio.privacy_preflight()
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0 if result["render_enabled"] else 3
+    if args.command == "desk":
+        try:
+            web.serve(args.port, args.data_dir, args.tailscale_host)
+            return 0
+        except (OSError, ValueError) as exc:
+            print(f"Desk did not start: {exc}", file=sys.stderr)
+            return 2
     if args.command in {"inspect", "search", "symbols", "propose", "apply", "undo", "recover"}:
         state_dir = Path(args.data_dir).expanduser() if args.data_dir else store.default_data_dir()
         try:

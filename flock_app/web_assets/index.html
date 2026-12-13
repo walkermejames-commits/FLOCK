@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Flock desk</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <div id="login" class="login-wrap">
+    <main class="login-panel" aria-labelledby="login-title">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 72 56" role="img" aria-label="Duck emblem">
+          <path d="M7 37c0-10 8-18 20-20l7-11 8 10c8 1 14 5 17 11l10 3-10 5c-1 12-11 19-27 19H18c-7 0-11-7-11-17Z"/>
+          <circle cx="43" cy="23" r="2"/>
+          <path d="M22 50 17 55M45 50l4 5"/>
+        </svg>
+      </div>
+      <h1 id="login-title">Your work stays here.</h1>
+      <p>Enter the one-session code shown in the Flock terminal.</p>
+      <form id="login-form">
+        <label for="access-code">Local access code</label>
+        <input id="access-code" name="token" type="password" autocomplete="current-password" required>
+        <button class="primary" type="submit">Open the desk</button>
+      </form>
+      <p id="login-error" class="error" role="alert"></p>
+      <p class="small-note">This desk listens on this computer only. It cannot open Private Studio.</p>
+    </main>
+  </div>
+
+  <div id="app" hidden>
+    <header class="topbar">
+      <a class="brand" href="#desk" aria-label="Flock desk home">
+        <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 72 56"><path d="M7 37c0-10 8-18 20-20l7-11 8 10c8 1 14 5 17 11l10 3-10 5c-1 12-11 19-27 19H18c-7 0-11-7-11-17Z"/><circle cx="43" cy="23" r="2"/><path d="M22 50 17 55M45 50l4 5"/></svg></span>
+        <span>Flock</span>
+      </a>
+      <div class="connection"><span class="live-dot" aria-hidden="true"></span><span id="connection-scope">On this computer</span></div>
+      <button id="logout" class="quiet-button" type="button">Sign out</button>
+    </header>
+
+    <main>
+      <section class="welcome-line">
+        <div>
+          <p class="small-note">Local workshop</p>
+          <h1>Your desk</h1>
+        </div>
+        <p id="notice" role="status" aria-live="polite">Waiting for your next move.</p>
+      </section>
+
+      <nav class="views" aria-label="Desk views">
+        <button data-view="desk" aria-current="page">Desk</button>
+        <button data-view="jobs">Jobs</button>
+        <button data-view="memory">Memory</button>
+        <button data-view="machines">Machines</button>
+        <button data-view="changes">Changes</button>
+        <button data-view="privacy">Privacy</button>
+        <button data-view="connections">Connections</button>
+      </nav>
+
+      <section id="view-desk" class="view" aria-labelledby="current-title">
+<section id="finish-card" class="finish-card" aria-labelledby="finish-heading">
+  <div><p class="small-note">Saved from the journal · no model call</p><h2 id="finish-heading">Finish card</h2><p id="finish-detail">Looking for saved ordinary-scope work.</p><p id="finish-next"></p></div>
+  <div class="actions"><button id="finish-pin" type="button">Pin for this session</button><button id="finish-dismiss" type="button">Dismiss</button></div>
+</section>
+        <div class="current-work">
+          <div class="task-copy">
+            <p class="small-note">Current work</p>
+            <h2 id="current-title">Nothing is running.</h2>
+            <p id="task-goal" class="task-goal">Choose a saved job to see its goal and next action.</p>
+            <div class="actions">
+              <button id="resume" class="primary" type="button" disabled>Resume job</button>
+              <button id="stop" class="stop-button" type="button" disabled>Stop</button>
+            </div>
+          </div>
+          <dl class="task-meta">
+            <div><dt>Project</dt><dd id="task-project">—</dd></div>
+            <div><dt>State</dt><dd id="task-state">No active job</dd></div>
+            <div><dt>Route</dt><dd id="task-route">No model calls while idle</dd></div>
+          </dl>
+        </div>
+
+        <div class="proof-strip">
+          <section>
+            <h2>Last proven result</h2>
+            <p id="last-result">Nothing has been completed yet.</p>
+          </section>
+          <section>
+            <h2>Next action</h2>
+            <p id="next-action">Pick a job from Jobs to continue.</p>
+          </section>
+        </div>
+        <p id="waiting-reason" class="waiting-reason" hidden></p>
+      </section>
+
+      <section id="view-jobs" class="view" hidden aria-labelledby="jobs-title">
+        <div class="section-heading"><div><p class="small-note">Saved locally</p><h2 id="jobs-title">Jobs</h2></div><button class="quiet-button refresh" type="button">Refresh</button></div>
+        <div id="jobs-list" class="list-region"></div>
+      </section>
+
+      <section id="view-memory" class="view" hidden aria-labelledby="memory-title">
+        <div class="section-heading"><div><p class="small-note">Project notes</p><h2 id="memory-title">Memory</h2></div>
+          <label class="select-label">Project <select id="memory-project"><option value="">Choose a project</option></select></label>
+        </div>
+        <div id="memory-list" class="list-region"><p>Choose a project to inspect ordinary-scope notes.</p></div>
+      </section>
+
+      <section id="view-machines" class="view" hidden aria-labelledby="machines-title">
+        <div class="section-heading"><div><p class="small-note">Measured on request</p><h2 id="machines-title">Machines</h2></div><button class="quiet-button refresh" type="button">Measure now</button></div>
+        <dl id="machine-facts" class="fact-list"><div><dt>Measurements</dt><dd>Not checked yet.</dd></div></dl>
+        <p class="small-note">Unknown means this desk could not measure it. Peer and GPU inference are never assumed.</p>
+      </section>
+
+      <section id="view-changes" class="view" hidden aria-labelledby="changes-title">
+        <div class="section-heading"><div><p class="small-note">Proposals and evidence</p><h2 id="changes-title">Changes</h2></div><button class="quiet-button refresh" type="button">Refresh</button></div>
+        <div id="changes-list" class="list-region"></div>
+      </section>
+
+      <section id="view-privacy" class="view" hidden aria-labelledby="privacy-title">
+        <div class="section-heading"><div><p class="small-note">What this build checked</p><h2 id="privacy-title">Privacy</h2></div><button class="quiet-button refresh" type="button">Check again</button></div>
+        <p id="privacy-state" class="privacy-state">Not checked yet.</p>
+        <ul id="privacy-checks" class="check-list"></ul>
+        <p id="privacy-risks" class="small-note"></p>
+      </section>
+<section id="view-connections" class="view" hidden aria-labelledby="connections-title">
+  <div class="section-heading"><div><p class="small-note">Disconnected by default · $0 automated provider spend</p><h2 id="connections-title">Connections</h2></div></div>
+  <p>“I already use this” opens a provider only after you choose and approve a sanitised task. Flock never asks for chat passwords, cookies, or copied OAuth tokens. Clipboard sync may expose anything you copy. Private Studio blocks every cloud path.</p>
+  <div class="connection-grid">
+    <article class="connection-card"><h3>Local</h3><p><strong>Permission needed</strong> · This computer · Ollama locality is unverified</p><p>Select an installed model after checking the local runtime. No model pulls.</p></article>
+    <article class="connection-card"><h3>ChatGPT</h3><p><strong>Manual only</strong> · Open ChatGPT and copy a reviewed task</p><p>Plan usage and account eligibility are not verified here. Sign-in alone would not permit inference.</p><a href="https://chatgpt.com/" target="_blank" rel="noreferrer">Open ChatGPT</a></article>
+    <article class="connection-card"><h3>Grok</h3><p><strong>Manual only</strong> · Open Grok and copy a reviewed task</p><p>xAI developer API is metered. A Grok or X subscription does not prove API credits.</p><a href="https://grok.com/" target="_blank" rel="noreferrer">Open Grok</a></article>
+    <article class="connection-card"><h3>Gemini</h3><p><strong>Manual only</strong> · Open Gemini and copy a reviewed task</p><p>Google sign-in or a consumer plan does not prove free API eligibility.</p><a href="https://gemini.google.com/" target="_blank" rel="noreferrer">Open Gemini</a></article>
+  </div>
+<form id="handover-form" class="handover-form">
+  <h3>Prepare a manual task</h3>
+  <p>Only include ordinary excerpts you have chosen to share. Flock does not add project memory or files automatically. Review the exact text before approving it.</p>
+  <label>Destination<select id="handover-provider"><option value="chatgpt">ChatGPT</option><option value="grok">Grok</option><option value="gemini">Gemini</option></select></label>
+  <label>Objective<textarea id="handover-objective" maxlength="4000" required></textarea></label>
+  <label>Constraints, one per line<textarea id="handover-constraints" maxlength="4000"></textarea></label>
+  <label>Source SHA-256 hashes, one per line<textarea id="handover-hashes" maxlength="4000"></textarea></label>
+  <label>Approved excerpts<textarea id="handover-excerpts" maxlength="20000"></textarea></label>
+  <label>Verified progress<textarea id="handover-progress" maxlength="4000"></textarea></label>
+  <label>Failed attempts<textarea id="handover-failures" maxlength="4000"></textarea></label>
+  <label>Pending decision<textarea id="handover-pending" maxlength="2000"></textarea></label>
+  <label>Expected response schema<textarea id="handover-schema" maxlength="2000" required>{"advice":"string"}</textarea></label>
+  <div class="actions"><button id="handover-preview" class="primary" type="button">Preview exact packet</button><button id="handover-approve" type="button" disabled>Approve this packet</button></div>
+  <p id="handover-status" role="status" aria-live="polite">No external request has been made.</p>
+  <label>Exact outgoing packet<textarea id="handover-text" readonly rows="12"></textarea></label>
+  <p id="handover-metrics" class="small-note"></p>
+  <div class="actions"><button id="handover-copy" type="button" disabled>Copy approved text</button><button id="handover-open" type="button" disabled>Open selected provider</button><button id="handover-cancel" type="button" disabled>Cancel approval</button></div>
+  <p class="small-note">Copying can expose text through clipboard sync. Copy and open are separate, deliberate clicks. Opening the provider does not send the task. The response you paste stays in this page's memory and is unverified.</p>
+  <label>Paste provider reply<textarea id="handover-reply" maxlength="100000"></textarea></label>
+  <button id="handover-import" type="button">Review pasted reply</button>
+  <pre id="handover-imported" class="imported-reply" aria-live="polite"></pre>
+</form>
+<p class="small-note">Automated cloud inference is locked. No provider metadata or generation calls have been made.</p>
+</section>
+    </main>
+    <footer><span>Flock runs on this computer.</span><span>No remote fonts, analytics or background model calls.</span></footer>
+  </div>
+</body>
+</html>
