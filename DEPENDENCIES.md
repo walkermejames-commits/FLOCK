@@ -1,6 +1,6 @@
 # Dependency and model licence inventory
 
-Last checked: 15 December 2026. This inventory describes this source checkout; it is not legal advice.
+Last checked: 15 December 2026. This inventory describes this source checkout and observed local model tags; it is not legal advice.
 
 ## Application dependencies
 
@@ -12,7 +12,9 @@ Last checked: 15 December 2026. This inventory describes this source checkout; i
 ## Optional runtimes and user-supplied models
 
 - Ollama is an external, separately installed runtime. Flock does not install or update it and does not pull models.
-- The local Ollama API's model listing reports names, sizes and digests, but does not establish the model's licence or permitted use. Before using or redistributing any model, identify its exact upstream model card and review its licence, attribution and use restrictions. The local tags `qwen3.5:4b`, `qwen3.5:4b-tools-32k`, and `qwen2.5-coder:7b` are recorded as observed tags only; this file does not certify their provenance or licensing.
+- The local Ollama API's model listing reports names, sizes and digests. `ollama show --license` returned Apache License 2.0 text for the three installed Qwen tags. Official model cards also identify Apache 2.0 for [Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B) and [Qwen2.5-Coder-7B-Instruct](https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct).
+- `qwen2.5-coder:7b` has local digest prefix `dae161e27b0e`, matching the published Ollama tag prefix; the official Ollama [tag listing](https://registry.ollama.com/library/qwen2.5-coder/tags) and Qwen model card support that mapping. The downloaded artifact's full upstream manifest hash and conversion chain were not independently reproduced, so retain the local digest in task records.
+- `qwen3.5:4b` and `qwen3.5:4b-tools-32k` return the Apache 2.0 license text locally. The official [Qwen3.5-4B card](https://huggingface.co/Qwen/Qwen3.5-4B) lists Apache 2.0. The local `qwen3.5:4b` digest prefix differs from the currently published Ollama tag prefix; the `tools-32k` tag is a local 32K-context variant with the same local weight-layer references shown by `ollama show --modelfile`. Their exact registry ancestry is therefore unverified. Do not redistribute these installed artifacts based only on their tag names.
 - The optional llama.cpp adapter is disabled unless a user explicitly supplies a compatible server binary and GGUF. Neither is bundled. Review the binary's upstream licence and the exact model card/licence before use or redistribution; GGUF metadata and a local digest do not prove usage rights.
 - No model or runtime has been approved for private-mode or verified-offline claims. Flock currently labels the Ollama route's locality unverified and keeps sensitive routing blocked.
 
