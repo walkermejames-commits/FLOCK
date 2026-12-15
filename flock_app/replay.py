@@ -61,13 +61,17 @@ def ensure_schema(con: sqlite3.Connection) -> None:
       output_hash TEXT NOT NULL CHECK(length(output_hash)=64),
       PRIMARY KEY(run_id,case_id,arm)
     );
+    CREATE TABLE IF NOT EXISTS replay_model_metadata(
+      run_id TEXT PRIMARY KEY REFERENCES replay_runs(run_id) ON DELETE CASCADE,
+      metadata_json TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS replay_active(
       singleton INTEGER PRIMARY KEY CHECK(singleton=1), label TEXT NOT NULL,
       previous_label TEXT, run_id TEXT REFERENCES replay_runs(run_id)
     );
     INSERT OR IGNORE INTO replay_active(singleton,label) VALUES(1,'baseline');
     """)
-    con.execute("INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(2,?)", (time.time(),))
+    con.execute("INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(4,?)", (time.time(),))
 
 
 def add_case(con: sqlite3.Connection, case: Case, *, now: float | None = None) -> None:
@@ -88,7 +92,7 @@ def add_case(con: sqlite3.Connection, case: Case, *, now: float | None = None) -
 
 def _compare(con: sqlite3.Connection, label: str, baseline_label: str,
             baseline: Callable[[str], Measurement], candidate: Callable[[str], Measurement], *,
-            now: float | None = None) -> dict[str, object]:
+            now: float | None = None, counterbalance: bool = False) -> dict[str, object]:
     if not label.strip() or len(label) > 120 or not baseline_label.strip() or len(baseline_label) > 120:
         raise ReplayError("Experiment labels must be bounded text")
     cases = con.execute("SELECT * FROM replay_cases WHERE opted_in=1 AND visibility='ordinary' AND held_out=1 ORDER BY case_id").fetchall()
@@ -97,10 +101,14 @@ def _compare(con: sqlite3.Connection, label: str, baseline_label: str,
     run_id = secrets.token_hex(16)
     con.execute("INSERT INTO replay_runs(run_id,label,created_at,state,baseline_label) VALUES(?,?,?,'measured',?)", (run_id, label, now or time.time(), baseline_label))
     per_task: dict[str, dict[str, list[float]]] = {}
-    total = {"baseline": {"quality": 0.0, "tool_calls": 0, "latency_ms": 0, "failed_attempts": 0}, "candidate": {"quality": 0.0, "tool_calls": 0, "latency_ms": 0, "failed_attempts": 0}}
-    for case in cases:
+    peak_memory: dict[str, list[int]] = {"baseline": [], "candidate": []}
+    total = {"baseline": {"quality": 0.0, "tool_calls": 0, "latency_ms": 0, "peak_memory_bytes": None, "failed_attempts": 0}, "candidate": {"quality": 0.0, "tool_calls": 0, "latency_ms": 0, "peak_memory_bytes": None, "failed_attempts": 0}}
+    for case_index, case in enumerate(cases):
         task = per_task.setdefault(case["task_type"], {"baseline": [], "candidate": []})
-        for arm, runner in (("baseline", baseline), ("candidate", candidate)):
+        order = (("baseline", baseline), ("candidate", candidate))
+        if counterbalance and case_index % 2:
+            order = tuple(reversed(order))
+        for arm, runner in order:
             measured = runner(case["input_text"])
             if not isinstance(measured, Measurement) or measured.tool_calls < 0 or measured.latency_ms < 0 or measured.failed_attempts < 0 or (measured.peak_memory_bytes is not None and measured.peak_memory_bytes < 0):
                 raise ReplayError("Runner returned invalid measurements")
@@ -114,20 +122,29 @@ def _compare(con: sqlite3.Connection, label: str, baseline_label: str,
             total[arm]["tool_calls"] += measured.tool_calls
             total[arm]["latency_ms"] += measured.latency_ms
             total[arm]["failed_attempts"] += measured.failed_attempts
+            if measured.peak_memory_bytes is not None:
+                peak_memory[arm].append(measured.peak_memory_bytes)
     count = len(cases)
     for arm in total:
         total[arm]["quality"] /= count
+        total[arm]["peak_memory_bytes"] = max(peak_memory[arm]) if peak_memory[arm] else None
     winner = total["candidate"]["quality"] > total["baseline"]["quality"] and all(sum(row["candidate"]) >= sum(row["baseline"]) for row in per_task.values())
     return {"run_id": run_id, "label": label, "baseline_label": baseline_label, "cases": count, "quality_metric": "strict exact match against the case's expected output; not a subjective quality score", "metrics": total, "per_task_quality": {kind: {arm: sum(scores)/len(scores) for arm, scores in arms.items()} for kind, arms in per_task.items()}, "candidate_wins": winner, "approved": False, "next_action": "Review held-out task results and approve explicitly if this candidate is a measured improvement"}
 
 
 def compare(con: sqlite3.Connection, label: str, baseline_label: str,
             baseline: Callable[[str], Measurement], candidate: Callable[[str], Measurement], *,
-            now: float | None = None) -> dict[str, object]:
+            now: float | None = None, counterbalance: bool = False,
+            model_metadata: dict[str, object] | None = None) -> dict[str, object]:
     ensure_schema(con)
     con.execute("SAVEPOINT flock_replay_measurement")
     try:
-        report = _compare(con, label, baseline_label, baseline, candidate, now=now)
+        report = _compare(con, label, baseline_label, baseline, candidate, now=now, counterbalance=counterbalance)
+        if model_metadata is not None:
+            if len(json.dumps(model_metadata, ensure_ascii=False)) > 4000:
+                raise ReplayError("Model run metadata exceeds the 4 KB limit")
+            con.execute("INSERT INTO replay_model_metadata(run_id,metadata_json) VALUES(?,?)", (report["run_id"], json.dumps(model_metadata, ensure_ascii=False, sort_keys=True)))
+            report["model_metadata"] = model_metadata
         con.execute("RELEASE SAVEPOINT flock_replay_measurement")
         return report
     except Exception:

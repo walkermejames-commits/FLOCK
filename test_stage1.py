@@ -1078,6 +1078,67 @@ class Stage7ReplayTests(unittest.TestCase):
             self.assertFalse(report["approved"])
             self.assertEqual(report["cases"], 1)
 
+    def test_local_comparison_is_bounded_to_two_preinstalled_model_calls(self) -> None:
+        replay.add_case(self.con, replay.Case("live-case-a", "format", "Return exactly FLOCK_REPLAY_ALPHA", "FLOCK_REPLAY_ALPHA", True, held_out=True))
+        replay.add_case(self.con, replay.Case("live-case-b", "format", "Return exactly FLOCK_REPLAY_BETA", "FLOCK_REPLAY_BETA", True, held_out=True))
+        self.con.close()
+        from types import SimpleNamespace
+        generated: list[tuple[str, str]] = []
+        def fake_generate(prompt: str, model: str) -> str:
+            generated.append((prompt, model))
+            if model == "baseline-local":
+                return "not exact"
+            return "FLOCK_REPLAY_ALPHA" if "ALPHA" in prompt else "FLOCK_REPLAY_BETA"
+        import contextlib
+        import io
+        output = io.StringIO()
+        with patch("flock_app.cli.list_models", return_value=[SimpleNamespace(name="baseline-local", digest="a" * 64, size=100), SimpleNamespace(name="candidate-local", digest="b" * 64, size=200)]), patch("flock_app.cli.generate", side_effect=fake_generate), contextlib.redirect_stdout(output):
+            status = cli.main(["--data-dir", self.temp.name, "replay", "compare-local", "--label", "candidate", "--baseline-label", "baseline", "--baseline-model", "baseline-local", "--candidate-model", "candidate-local"])
+        self.assertEqual(status, 0)
+        report = json.loads(output.getvalue())
+        self.assertTrue(report["candidate_wins"])
+        self.assertEqual(report["inference_calls"], 4)
+        self.assertFalse(report["automatic_adoption"])
+        self.assertIsNone(report["metrics"]["candidate"]["peak_memory_bytes"])
+        self.assertIn("locality and retention unverified", report["route"])
+        self.assertEqual(report["model_metadata"]["baseline"]["digest"], "a" * 64)
+        stored = db.connect(self.database)
+        metadata_row = stored.execute("SELECT metadata_json FROM replay_model_metadata WHERE run_id=?", (report["run_id"],)).fetchone()
+        self.assertEqual(json.loads(metadata_row[0]), report["model_metadata"])
+        stored.close()
+        self.assertEqual(generated, [
+            ("Return exactly FLOCK_REPLAY_ALPHA", "baseline-local"),
+            ("Return exactly FLOCK_REPLAY_ALPHA", "candidate-local"),
+            ("Return exactly FLOCK_REPLAY_BETA", "candidate-local"),
+            ("Return exactly FLOCK_REPLAY_BETA", "baseline-local"),
+        ])
+
+    def test_local_comparison_refuses_multiple_held_out_cases_before_inference(self) -> None:
+        replay.add_case(self.con, replay.Case("one", "format", "Return A", "A", True, held_out=True))
+        self.con.close()
+        with patch("flock_app.cli.generate") as generate:
+            status = cli.main(["--data-dir", self.temp.name, "replay", "compare-local", "--label", "candidate", "--baseline-label", "baseline", "--baseline-model", "baseline-local", "--candidate-model", "candidate-local"])
+            generate.assert_not_called()
+        self.assertEqual(status, 2)
+        con = db.connect(self.database)
+        replay.add_case(con, replay.Case("two", "format", "Return B", "B", True, held_out=True))
+        replay.add_case(con, replay.Case("three", "format", "Return C", "C", True, held_out=True))
+        con.close()
+        with patch("flock_app.cli.generate") as generate:
+            status = cli.main(["--data-dir", self.temp.name, "replay", "compare-local", "--label", "candidate", "--baseline-label", "baseline", "--baseline-model", "baseline-local", "--candidate-model", "candidate-local"])
+            generate.assert_not_called()
+        self.assertEqual(status, 2)
+
+    def test_local_comparison_refuses_missing_exact_model_without_pulling(self) -> None:
+        replay.add_case(self.con, replay.Case("one", "format", "Return A", "A", True, held_out=True))
+        replay.add_case(self.con, replay.Case("two", "format", "Return B", "B", True, held_out=True))
+        self.con.close()
+        from types import SimpleNamespace
+        with patch("flock_app.cli.list_models", return_value=[SimpleNamespace(name="baseline-local")]), patch("flock_app.cli.generate") as generate:
+            status = cli.main(["--data-dir", self.temp.name, "replay", "compare-local", "--label", "candidate", "--baseline-label", "baseline", "--baseline-model", "baseline-local", "--candidate-model", "missing-local"])
+            generate.assert_not_called()
+        self.assertEqual(status, 2)
+
     def test_candidate_regression_is_not_a_winner_or_adoptable(self) -> None:
         replay.add_case(self.con, replay.Case("a", "writing", "scene", "accurate", True, held_out=True))
         report = replay.compare(self.con, "worse", "baseline", lambda _: replay.Measurement("accurate"), lambda _: replay.Measurement("longer but inaccurate"))

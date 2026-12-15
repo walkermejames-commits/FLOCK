@@ -162,6 +162,11 @@ def _parser() -> argparse.ArgumentParser:
     replay_compare.add_argument("--label", required=True)
     replay_compare.add_argument("--baseline-label", required=True)
     replay_compare.add_argument("--results", required=True, help="Local JSON file with baseline/candidate measurement arrays in held-out case order")
+    replay_local = replay_sub.add_parser("compare-local", help="Compare two exact installed Ollama models on two held-out cases (four bounded calls)")
+    replay_local.add_argument("--label", required=True)
+    replay_local.add_argument("--baseline-label", required=True)
+    replay_local.add_argument("--baseline-model", required=True)
+    replay_local.add_argument("--candidate-model", required=True)
     replay_add = replay_sub.add_parser("add-case", help="Import one sanitized replay case with explicit opt-in")
     replay_add.add_argument("case_file")
     replay_add.add_argument("--opt-in", action="store_true", required=True)
@@ -351,6 +356,43 @@ def main(argv: list[str] | None = None) -> int:
                     return next_measurement
                 result = replay.compare(con, args.label, args.baseline_label, runner("baseline"), runner("candidate"))
                 print(json.dumps(result, ensure_ascii=False, indent=2))
+            elif args.replay_command == "compare-local":
+                if args.baseline_model == args.candidate_model:
+                    raise replay.ReplayError("Choose two different exact models")
+                held_out = con.execute("SELECT case_id,input_text FROM replay_cases WHERE opted_in=1 AND visibility='ordinary' AND held_out=1 ORDER BY case_id").fetchall()
+                if len(held_out) != 2:
+                    raise replay.ReplayError("Local comparison requires exactly two opted-in held-out cases; this counterbalances order and caps the run at four model calls")
+                if any(len(case["input_text"]) > 10_000 for case in held_out):
+                    raise replay.ReplayError("Held-out case exceeds the local model prompt limit")
+                installed = {model.name: model for model in list_models()}
+                if args.baseline_model not in installed or args.candidate_model not in installed:
+                    raise replay.ReplayError("Both exact models must already be installed on the configured local Ollama route; Flock never pulls models")
+                metadata = {
+                    "baseline": {"name": args.baseline_model, "digest": installed[args.baseline_model].digest, "size_bytes": installed[args.baseline_model].size},
+                    "candidate": {"name": args.candidate_model, "digest": installed[args.candidate_model].digest, "size_bytes": installed[args.candidate_model].size},
+                    "runtime": "Ollama",
+                    "runtime_build": "unknown",
+                    "route": "127.0.0.1:11434",
+                    "locality": "unverified",
+                    "retention": "unverified",
+                    "context_tokens": 4096,
+                    "measured_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                }
+                def local_model(model_name: str):
+                    def measure(input_text: str) -> replay.Measurement:
+                        started = time.perf_counter()
+                        output = generate(input_text, model_name)
+                        latency_ms = int((time.perf_counter() - started) * 1000)
+                        return replay.Measurement(output=output, tool_calls=0, latency_ms=latency_ms, peak_memory_bytes=None, failed_attempts=0)
+                    return measure
+                result = replay.compare(con, f"{args.label} [{args.candidate_model}]", f"{args.baseline_label} [{args.baseline_model}]", local_model(args.baseline_model), local_model(args.candidate_model), counterbalance=True, model_metadata=metadata)
+                result["baseline_model"] = args.baseline_model
+                result["candidate_model"] = args.candidate_model
+                result["route"] = "Ollama loopback; upstream locality and retention unverified"
+                result["inference_calls"] = 4
+                result["call_order"] = "baseline, candidate on case 1; candidate, baseline on case 2"
+                result["automatic_adoption"] = False
+                print(json.dumps(result, ensure_ascii=False, indent=2))
             elif args.replay_command == "add-case":
                 data = json.loads(Path(args.case_file).read_text(encoding="utf-8"))
                 case = replay.Case(case_id=data["case_id"], task_type=data["task_type"], input_text=data["input_text"], expected_output=data["expected_output"], opted_in=True, visibility=data.get("visibility", "ordinary"), private=bool(data.get("private", False)), held_out=bool(data.get("held_out", False)))
@@ -361,7 +403,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(f"Rolled back to: {replay.rollback(con)}")
             return 0
-        except (replay.ReplayError, OSError, KeyError, TypeError, json.JSONDecodeError, sqlite3.Error) as exc:
+        except (replay.ReplayError, ModelError, OSError, KeyError, TypeError, json.JSONDecodeError, sqlite3.Error) as exc:
             print(f"Replay operation stopped: {exc}", file=sys.stderr)
             return 2
         finally:
