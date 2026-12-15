@@ -1,6 +1,6 @@
 # Flock build record
 
-Updated: 2026-12-13
+Updated: 2026-12-15
 
 ## Workspace inspection
 
@@ -24,7 +24,7 @@ Updated: 2026-12-13
 | 5: desk and private network | Partial | Authenticated loopback desk, responsive static UI, optional Tailscale host allowlist, and in-memory typed worker envelope tests exist. Real tailnet TLS, peer transport, enrollment/revocation and peer-result verification remain disabled/unverified. |
 | 6: optional cloud handover | Partial; spend locked | Provider contracts, manual adapters, exact-digest one-use consent, credential filtering, private-mode block and untrusted reply labeling. No live providers, keys, routing or checkpoint fallback. |
 | 6A: existing AI connections | Partial; manual-only | Four provider cards, exact packet preview, digest-bound one-time approval, explicit clipboard/open buttons and untrusted reply display. Credentials/auth/billing verification/model discovery remain disabled. |
-| 7: replay bench and Finish | Partial; local fixture evidence | Opt-in held-out replay scoring/adoption rollback CLI/API and deterministic Finish card are implemented. Evaluation on actual model outputs, richer Finish dismissal persistence and real model benchmark remain unverified. |
+| 7: replay bench and Finish | Partial; bounded live local comparison smoke-tested | Opt-in replay scoring, explicitly approved adoption/rollback, persisted Finish pin/dismiss preferences, and deterministic model-free Finish cards are implemented. Two live exact-format canaries were compared across installed Ollama models with counterbalanced order; both scored 100%, so there was no candidate win or adoption. Representative task-quality, sustained latency, memory, and runtime-build evidence remain unverified. |
 
 ## Stage 1 acceptance checks
 
