@@ -399,6 +399,17 @@ def _handler_for(server: DeskServer) -> type[BaseHTTPRequestHandler]:
                                 server._handover_approvals.pop(approval_id, None)
                 self._json(200, {"authenticated": False}, {"Set-Cookie": "flock_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"})
                 return
+            if self.path == "/api/finish/preferences":
+                if set(body) != {"action", "project"}:
+                    self._json(HTTPStatus.BAD_REQUEST, {"error": "Finish preference requires only action and project"})
+                    return
+                try:
+                    result = finish.set_preference(server.database, body.get("action"), body.get("project"))
+                except ValueError as exc:
+                    self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                self._json(200, result)
+                return
             pieces = self.path.strip("/").split("/")
             if len(pieces) == 4 and pieces[0:2] == ["api", "jobs"] and pieces[3] in {"resume", "cancel"}:
                 if body:

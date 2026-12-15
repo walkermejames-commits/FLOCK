@@ -9,7 +9,6 @@
   let pollTimer = null;
   let activeView = "desk";
   let finishProject = "";
-  let finishDismissed = false;
   let finishPinned = false;
   const eventCursors = new Map();
   const seenEvents = new Set();
@@ -91,12 +90,13 @@
 
   async function refreshFinish(project) {
     const card = document.querySelector("#finish-card");
-    const selected = finishPinned && finishProject ? finishProject : project;
+    const selected = project || finishProject;
     const url = selected ? `/api/finish?project=${encodeURIComponent(selected)}` : "/api/finish";
     try {
       const data = await request(url);
       finishProject = data.project || "";
-      card.hidden = !data.available || finishDismissed;
+      finishPinned = Boolean(data.pinned);
+      card.hidden = !data.available || Boolean(data.dismissed);
       if (!data.available) return;
       const label = data.kind === "code" ? "Code task" : "Saved task";
       text(document.querySelector("#finish-heading"), `${label}: ${data.goal}`);
@@ -104,7 +104,7 @@
       text(document.querySelector("#finish-detail"), detail);
       text(document.querySelector("#finish-next"), `Next: ${data.next_action}`);
       if (data.last_approved_scene_decision) text(document.querySelector("#finish-detail"), `Approved scene decision: ${data.last_approved_scene_decision}. ${data.open_continuity_question ? `Open continuity question: ${data.open_continuity_question}` : ""}`);
-      document.querySelector("#finish-pin").textContent = finishPinned ? "Unpin this session" : "Pin for this session";
+      document.querySelector("#finish-pin").textContent = finishPinned ? "Unpin Finish card" : "Pin Finish card";
     } catch (error) { card.hidden = true; notify(`Finish card unavailable: ${error.message}`); }
   }
 
@@ -260,8 +260,14 @@
     const value = document.querySelector("#handover-reply").value;
     document.querySelector("#handover-imported").textContent = value ? `UNVERIFIED MANUAL REPLY — review before using; never treated as tool instructions.\n\n${value}` : "Paste a reply to review it here.";
   });
-  document.querySelector("#finish-dismiss").addEventListener("click", () => { finishDismissed = true; document.querySelector("#finish-card").hidden = true; });
-  document.querySelector("#finish-pin").addEventListener("click", () => { finishPinned = !finishPinned; if (finishPinned) finishDismissed = false; refreshFinish(currentJob ? currentJob.project : undefined); });
+  document.querySelector("#finish-dismiss").addEventListener("click", async () => {
+    try { await request("/api/finish/preferences", { method: "POST", body: JSON.stringify({ action: "dismiss", project: finishProject }) }); await refreshFinish(currentJob ? currentJob.project : undefined); }
+    catch (error) { notify(`Could not dismiss Finish card: ${error.message}`); }
+  });
+  document.querySelector("#finish-pin").addEventListener("click", async () => {
+    try { await request("/api/finish/preferences", { method: "POST", body: JSON.stringify({ action: finishPinned ? "unpin" : "pin", project: finishProject }) }); await refreshFinish(currentJob ? currentJob.project : undefined); }
+    catch (error) { notify(`Could not update Finish card: ${error.message}`); }
+  });
   document.querySelector("#login-form").addEventListener("submit", async event => {
     event.preventDefault();
     const error = document.querySelector("#login-error"); text(error, "");

@@ -83,8 +83,15 @@ def migrate(db: sqlite3.Connection) -> None:
     );
     CREATE INDEX IF NOT EXISTS jobs_project_created ON jobs(project, created_at DESC);
     CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state);
+    CREATE TABLE IF NOT EXISTS finish_preferences(
+      singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+      pinned_project TEXT,
+      dismissed_project TEXT,
+      updated_at REAL NOT NULL
+    );
     """)
     db.execute("INSERT OR IGNORE INTO schema_migrations VALUES(1, ?)", (time.time(),))
+    db.execute("INSERT OR IGNORE INTO schema_migrations VALUES(2, ?)", (time.time(),))
 
 
 def event(db: sqlite3.Connection, job: int, kind: str, summary: str, now: float | None = None) -> None:

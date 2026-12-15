@@ -720,6 +720,24 @@ class Stage5DeskTests(unittest.TestCase):
         self.assertIn("node.textContent", script)
         self.assertNotIn("innerHTML", script)
 
+    def test_finish_preference_api_requires_csrf_and_rejects_private_only_projects(self) -> None:
+        con = db.connect(self.server.database)
+        job_id = db.create_job(con, "finish-api", "Ordinary saved task", "fixture", simulated=True)
+        con.execute("UPDATE jobs SET state='done',result='Verified fixture result' WHERE id=?", (job_id,))
+        db.create_job(con, "private-api", "Private task", "fixture", simulated=True, policy={"sensitivity": "private"})
+        con.close()
+        self.login()
+        status, _, _ = self.call("POST", "/api/finish/preferences", {"action": "pin", "project": "finish-api"}, origin=self.origin, cookie=self.cookie)
+        self.assertEqual(status, 403)
+        status, _, body = self.call("POST", "/api/finish/preferences", {"action": "pin", "project": "finish-api"}, origin=self.origin, cookie=self.cookie, csrf=self.csrf)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["pinned_project"], "finish-api")
+        status, _, body = self.call("GET", "/api/finish?project=private-api", cookie=self.cookie)
+        self.assertEqual(status, 200)
+        self.assertNotIn("Private task", body.decode())
+        status, _, body = self.call("POST", "/api/finish/preferences", {"action": "pin", "project": "private-api"}, origin=self.origin, cookie=self.cookie, csrf=self.csrf)
+        self.assertEqual(status, 400)
+
     def test_tailscale_allowlist_requires_named_https_origin_and_keeps_loopback_bind(self) -> None:
         self.server.shutdown()
         self.server.server_close()
@@ -1087,6 +1105,7 @@ class Stage7FinishTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "finish.sqlite3"
             con = db.connect(path)
+            self.assertEqual(con.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0], 2)
             job = db.create_job(con, "novel", "Continue chapter", "fixture", simulated=True)
             con.execute("UPDATE jobs SET state='done',result='Atlas chose the green coat',next_action='Resolve the letter detail' WHERE id=?", (job,))
             db.create_job(con, "novel", "private writing job", "fixture", simulated=True, policy={"sensitivity": "private"})
@@ -1103,6 +1122,45 @@ class Stage7FinishTests(unittest.TestCase):
             self.assertEqual(first["last_approved_scene_decision"], "Keep Atlas in the green coat")
             self.assertFalse(first["inference_used"])
             self.assertNotIn("private author note", json.dumps(first))
+
+    def test_finish_preferences_persist_pin_and_dismiss_without_exposing_private_only_projects(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "finish.sqlite3"
+            con = db.connect(path)
+            job = db.create_job(con, "novel", "Continue chapter", "fixture", simulated=True)
+            con.execute("UPDATE jobs SET state='done',result='Chapter is ready' WHERE id=?", (job,))
+            db.create_job(con, "private-only", "Private session", "fixture", simulated=True, policy={"sensitivity": "private"})
+            con.close()
+            self.assertEqual(finish.set_preference(path, "pin", "novel")["pinned_project"], "novel")
+            pinned = finish.finish_card(path, "another-project")
+            self.assertEqual(pinned["project"], "novel")
+            self.assertTrue(pinned["pinned"])
+            dismissed = finish.set_preference(path, "dismiss", "novel")
+            self.assertIsNone(dismissed["pinned_project"])
+            self.assertEqual(finish.finish_card(path, "novel")["dismissed"], True)
+            with self.assertRaisesRegex(ValueError, "No ordinary-scope"):
+                finish.set_preference(path, "pin", "private-only")
+            self.assertEqual(finish.set_preference(path, "pin", "novel")["dismissed_project"], None)
+            self.assertTrue(finish.finish_card(path, "novel")["pinned"])
+
+    def test_novel_finish_card_has_deterministic_five_minute_action_and_memory_context(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "novel.sqlite3"
+            con = db.connect(path)
+            job = db.create_job(con, "Chromatica", "Continue the interrupted chapter", "fixture", simulated=True)
+            con.execute("UPDATE jobs SET state='paused',result='The twins leave the station' WHERE id=?", (job,))
+            memory.ensure_schema(con)
+            decision = memory.add(con, "Chromatica", "Both twins are male", kind="decision", scope="canon")
+            memory.confirm(con, "Chromatica", decision["id"])
+            memory.add(con, "Chromatica", "Draft calls one twin her sister", status="conflict")
+            con.close()
+            first = finish.finish_card(path, "Chromatica")
+            second = finish.finish_card(path, "Chromatica")
+            self.assertEqual(first, second)
+            self.assertEqual(first["last_approved_scene_decision"], "Both twins are male")
+            self.assertEqual(first["open_continuity_question"], "Draft calls one twin her sister")
+            self.assertEqual(first["next_action"], "In five minutes, review the last saved result and write one specific next action.")
+            self.assertFalse(first["inference_used"])
 
 class ReleaseBackupTests(unittest.TestCase):
     def test_consistent_backup_verify_digest_guard_and_restore(self) -> None:
