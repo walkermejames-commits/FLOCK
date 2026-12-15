@@ -102,7 +102,7 @@ def create_job(db: sqlite3.Connection, project: str, goal: str, model: str, simu
     route = "simulated" if simulated else "ollama_unverified"
     snapshot = {"destination": "this computer", "change_mode": "read_only", "spend_limit": 0, "runtime_locality": "simulated" if simulated else "unverified", "sensitivity": "ordinary"}
     snapshot.update(policy or {})
-    with db:
+    with transaction(db):
         cur = db.execute("INSERT INTO jobs(project,goal,policy_snapshot,state,revision,created_at,model,route) VALUES(?,?,?,'queued',0,?,?,?)", (project, goal, json.dumps(snapshot), time.time(), model, route))
         job = int(cur.lastrowid)
         digest = hashlib.sha256((goal + "\0" + model).encode("utf-8")).hexdigest()
@@ -118,5 +118,8 @@ def transaction(db: sqlite3.Connection) -> Iterator[None]:
         yield
         db.execute("COMMIT")
     except BaseException:
-        db.execute("ROLLBACK")
+        # SQLITE_FULL and some I/O failures may have already rolled back the
+        # active transaction. Do not mask the original storage error.
+        if db.in_transaction:
+            db.execute("ROLLBACK")
         raise

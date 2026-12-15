@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 import http.client
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -40,6 +44,47 @@ class Stage1Tests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.temp.cleanup()
+
+    def test_job_intent_step_and_event_roll_back_as_one_transaction(self) -> None:
+        with closing(db.connect(Path(self.temp.name) / "atomic-create.sqlite3")) as con:
+            con.execute("CREATE TRIGGER reject_job_event BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'injected event write failure'); END")
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "injected event write failure"):
+                db.create_job(con, "fixture", "atomic intent", "tiny")
+            self.assertEqual(con.execute("SELECT count(*) FROM jobs").fetchone()[0], 0)
+            self.assertEqual(con.execute("SELECT count(*) FROM steps").fetchone()[0], 0)
+            self.assertEqual(con.execute("SELECT count(*) FROM events").fetchone()[0], 0)
+            self.assertEqual(con.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+
+    def test_job_creation_under_sqlite_page_limit_leaves_database_consistent(self) -> None:
+        with closing(db.connect(Path(self.temp.name) / "disk-full.sqlite3")) as con:
+            pages = con.execute("PRAGMA page_count").fetchone()[0]
+            con.execute(f"PRAGMA max_page_count={pages}")
+            with self.assertRaisesRegex(sqlite3.OperationalError, "full"):
+                db.create_job(con, "fixture", "x" * 10000, "tiny")
+            self.assertEqual(con.execute("SELECT count(*) FROM jobs").fetchone()[0], 0)
+            self.assertEqual(con.execute("SELECT count(*) FROM steps").fetchone()[0], 0)
+            self.assertEqual(con.execute("SELECT count(*) FROM events").fetchone()[0], 0)
+            self.assertEqual(con.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+
+    def test_process_exit_mid_transaction_rolls_back_uncommitted_job_intent(self) -> None:
+        path = Path(self.temp.name) / "crash-mid-transaction.sqlite3"
+        with closing(db.connect(path)):
+            pass
+        child = """
+import os, sys
+from flock_app import db
+con = db.connect(sys.argv[1])
+con.execute('BEGIN IMMEDIATE')
+con.execute("INSERT INTO jobs(project,goal,policy_snapshot,state,revision,created_at,model,route) VALUES('fixture','uncommitted','{}','queued',0,1,'tiny','simulated')")
+os._exit(23)
+"""
+        result = subprocess.run([sys.executable, "-c", child, str(path)], cwd=Path(__file__).resolve().parent, timeout=10, check=False, capture_output=True)
+        self.assertEqual(result.returncode, 23, result.stderr.decode("utf-8", errors="replace"))
+        with closing(db.connect(path)) as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM jobs").fetchone()[0], 0)
+            self.assertEqual(con.execute("SELECT count(*) FROM steps").fetchone()[0], 0)
+            self.assertEqual(con.execute("SELECT count(*) FROM events").fetchone()[0], 0)
+            self.assertEqual(con.execute("PRAGMA integrity_check").fetchone()[0], "ok")
 
     def test_success_is_committed_and_done_resume_does_not_call_model(self) -> None:
         with patch("flock_app.jobs.generate", return_value="hello") as model:
@@ -462,6 +507,17 @@ class Stage4Tests(unittest.TestCase):
             with self.assertRaisesRegex(llama_cpp.RuntimeError, "launch blocked"):
                 llama_cpp.launch_cpu_server(binary, model, required_isa="avx2", threads=2, context=2048)
             process.assert_not_called()
+
+    def test_cpu_server_refuses_unknown_or_insufficient_memory_before_launch(self) -> None:
+        binary = self.root / "llama-server.exe"
+        binary.write_bytes(b"fixture binary")
+        model = self.root / "selected.gguf"
+        model.write_bytes(b"GGUF" + (3).to_bytes(4, "little") + (2).to_bytes(8, "little") + (1).to_bytes(8, "little") + bytes(8))
+        for available in (None, 1024):
+            with self.subTest(available=available), patch("flock_app.llama_cpp.inspect_runtime", return_value={"can_launch": True, "blockers": []}), patch("flock_app.llama_cpp.available_ram_bytes", return_value=available), patch("flock_app.llama_cpp.subprocess.Popen") as process:
+                with self.assertRaisesRegex(llama_cpp.RuntimeError, "memory preflight"):
+                    llama_cpp.launch_cpu_server(binary, model, required_isa="avx2", threads=2, context=2048)
+                process.assert_not_called()
 
     def test_streaming_chat_measures_ttft_and_rejects_incomplete_completion(self) -> None:
         class Response:

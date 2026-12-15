@@ -9,6 +9,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import socket
 import subprocess
 import threading
 import time
@@ -142,6 +143,27 @@ def _handler_for(server: DeskServer) -> type[BaseHTTPRequestHandler]:
             if not isinstance(value, dict):
                 raise ValueError("JSON request must be an object")
             return value
+
+        def _discard_rejected_body(self) -> None:
+            """Drain a small rejected POST so TCP close does not reset its response."""
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self.close_connection = True
+                return
+            if not 0 <= length <= MAX_BODY:
+                self.close_connection = True
+                return
+            previous_timeout = self.connection.gettimeout()
+            try:
+                self.connection.settimeout(2.0)
+                body = self.rfile.read(length)
+                if len(body) != length:
+                    self.close_connection = True
+            except (OSError, socket.timeout):
+                self.close_connection = True
+            finally:
+                self.connection.settimeout(previous_timeout)
 
         def _session(self) -> tuple[str, str] | None:
             cookie = http.cookies.SimpleCookie()
@@ -281,6 +303,7 @@ def _handler_for(server: DeskServer) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:  # noqa: N802
             if not self._host_ok() or not self._origin_ok():
+                self._discard_rejected_body()
                 self._json(HTTPStatus.FORBIDDEN, {"error": "Host or Origin rejected"})
                 return
             try:
