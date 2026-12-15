@@ -74,6 +74,8 @@ python3 -m flock_app desk --tailscale-host your-machine.your-tailnet.ts.net
 
 To test plumbing without making a model call, use `ask "fixture" --model fixture --simulate`. The result is explicitly marked `SIMULATED`. `--ephemeral` keeps prompt and answer in process memory and forfeits crash recovery. Ollama on loopback is labelled upstream-unverified; Ollama may keep its own records. Use `--sensitive` only with the simulated ephemeral fixture until a runtime can prove offline operation.
 
+To see a job survive an outage across two separate processes without calling a model or provider, run `py -3 fixtures\recovery_demo.py` on Windows or `python3 fixtures/recovery_demo.py` on POSIX. The script uses a temporary database, marks every phase `SIMULATED`, and removes the database when it exits.
+
 Ollama runs from its existing configuration. Set `OLLAMA_MODELS` before starting Ollama if model files are on another drive. Flock never changes that setting, downloads weights, inherits proxies, follows redirects, or sends prompts anywhere except the fixed loopback Ollama address.
 
 Stage 2 offers bounded project inspection, search and Python AST symbol lookup. Exact patch actions are staged under the Flock application data directory and require the proposal's approval digest before apply. Only the bundled `retry_count: 3 -> 0` JSON fixture has an independent validator; other files are marked for manual review. No arbitrary project tests or shell commands are run. Applied changes have a hash-checked backup, journal, recovery and undo path.
