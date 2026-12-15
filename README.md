@@ -1,6 +1,6 @@
 # Flock
 
-Flock is a local agent workshop. This checkout has the Stage 1 durable answer-job runner, a bounded Stage 2 inspection and patch-approval workflow, and Stage 3 project-scoped cited memory. Remaining implementation status and evidence are tracked in `BUILD.md`.
+Flock is a local agent workshop. Stage implementation and acceptance evidence are tracked in `BUILD.md`; the current dependency and model-licence inventory is in `DEPENDENCIES.md`.
 
 ## Requirements
 
@@ -12,6 +12,15 @@ Application data is kept in `%LOCALAPPDATA%\Flock\flock.sqlite3` on Windows and 
 ## Quick start
 
 Windows PowerShell:
+
+```powershell
+cd C:\Users\imedt\Flock
+.\Start-Flock.ps1
+```
+
+Keep that terminal open, then open `http://127.0.0.1:8765/` and enter the one-session access code shown in the terminal. If port 8765 is already occupied, run the script with `-Port 8766`.
+
+For individual CLI commands and acceptance checks:
 
 ```powershell
 cd C:\Users\imedt\Flock
