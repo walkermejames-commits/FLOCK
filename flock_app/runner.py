@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import http.client
 import queue
 import socket
@@ -12,16 +13,17 @@ from email.utils import parsedate_to_datetime
 from datetime import timezone
 from dataclasses import dataclass
 from typing import Callable
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
+import uuid
 
-BASE = "http://127.0.0.1:11434/api/"
+TOWER_BASE = "http://127.0.0.1:8750"
 MAX_RESPONSE = 2_000_000
 MAX_PROMPT = 10_000
 
 
 class ModelError(Exception):
     state = "waiting_for_model"
-    next_action = "Check that Ollama is running and the exact model is installed."
+    next_action = "Check that the Control Tower and local Ollama are running and the exact model is installed."
 
 
 class RateLimited(ModelError):
@@ -44,17 +46,45 @@ class ModelInfo:
     digest: str | None
 
 
-def _request(path: str, body: dict[str, object] | None, cancel: Callable[[], bool] | None = None) -> bytes:
-    if path not in {"tags", "chat"}:
-        raise ValueError("Unsupported Ollama endpoint")
+def _request(
+    path: str,
+    body: dict[str, object] | None,
+    cancel: Callable[[], bool] | None = None,
+    *,
+    job_id: str | None = None,
+    idempotency_key: str | None = None,
+) -> bytes:
+    backend = os.environ.get("FLOCK_MODEL_BACKEND", "tower").strip().lower()
+    if backend != "tower":
+        raise ModelError("FLOCK jobs must use the MSI Control Tower admission bridge")
+    if path not in {"tags", "chat", "submit", "status", "cancel", "mode"}:
+        raise ValueError("Unsupported local model endpoint")
     data = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
-    url = urlsplit(BASE + path)
-    if url.scheme != "http" or url.hostname != "127.0.0.1" or url.port != 11434 or url.query or url.fragment:
-        raise ValueError("Ollama URL must remain the configured loopback endpoint")
+    route_path = "submit" if path == "chat" else path
+    if route_path == "status" or route_path == "cancel":
+        if not job_id or len(job_id) > 80:
+            raise ValueError("A valid Tower bridge job ID is required")
+        route = f"/api/flock/jobs/{quote(job_id, safe='')}" + ("/cancel" if route_path == "cancel" else "")
+    else:
+        route = {"tags": "/api/flock/models", "submit": "/api/flock/jobs", "mode": "/api/mode/flock"}[route_path]
+    url = urlsplit(TOWER_BASE + route)
+    expected_port = 8750
+    if url.scheme != "http" or url.hostname != "127.0.0.1" or url.port != expected_port or url.query or url.fragment:
+        raise ValueError("FLOCK model requests must remain on the configured local loopback service")
     headers = {"Content-Type": "application/json"}
-    method = "GET" if data is None else "POST"
-    deadline = time.monotonic() + (15 if path == "tags" else 180)
-    open_timeout = 15 if path == "tags" else 180
+    protected = route_path in {"submit", "status", "cancel"}
+    if protected:
+        token = os.environ.get("FLOCK_BRIDGE_TOKEN", "").strip()
+        if not token:
+            raise ModelError("FLOCK MSI bridge credentials are unavailable; no model request was sent")
+        headers.update({"X-Flock-Caller": "flock-msi", "Authorization": f"Bearer {token}"})
+    if route_path == "submit":
+        headers["Idempotency-Key"] = idempotency_key or str(uuid.uuid4())
+    method = "POST" if route_path in {"submit", "cancel", "mode"} else "GET"
+    if method == "POST" and data is None:
+        data = b"{}"
+    deadline = time.monotonic() + (15 if route_path in {"tags", "status", "cancel", "submit"} else 180)
+    open_timeout = 15 if route_path in {"tags", "status", "cancel", "submit"} else 180
     connection = http.client.HTTPConnection(url.hostname, url.port, timeout=open_timeout)
     opened: queue.Queue[tuple[bool, object]] = queue.Queue(maxsize=1)
 
@@ -101,16 +131,11 @@ def _request(path: str, body: dict[str, object] | None, cancel: Callable[[], boo
                     retry = None
             raise RateLimited(retry)
         if status in (401, 402, 403):
-            err = ModelError(f"Ollama rejected the request with HTTP {status}; no credential or payment retry was attempted")
+            err = ModelError(f"The local model gateway rejected the request with HTTP {status}; no credential or payment retry was attempted")
             err.state, err.next_action = "failed", "Inspect the local runtime configuration."
             raise err
         if status != 200:
             raise ModelError(f"Ollama returned HTTP {status}")
-        if path == "chat":
-            try:
-                response.fp.raw._sock.settimeout(3)
-            except AttributeError:
-                pass  # Lightweight test doubles need no socket adjustment.
         declared = response.headers.get("Content-Length") if getattr(response, "headers", None) else None
         if declared is not None:
             try:
@@ -143,7 +168,7 @@ def _request(path: str, body: dict[str, object] | None, cancel: Callable[[], boo
     except (ConnectionError, OSError, http.client.HTTPException) as exc:
         if cancel and cancel():
             raise Cancelled() from exc
-        raise ModelError("Ollama is unreachable at 127.0.0.1:11434") from exc
+        raise ModelError("Local JamesAI Control Tower bridge is unreachable at 127.0.0.1:8750") from exc
     finally:
         connection.close()
         if "response" in locals():
@@ -169,57 +194,72 @@ def list_models() -> list[ModelInfo]:
     return result
 
 
-def generate(goal: str, model: str, cancel: Callable[[], bool] | None = None) -> str:
+def generate(
+    goal: str,
+    model: str,
+    cancel: Callable[[], bool] | None = None,
+    *,
+    idempotency_key: str | None = None,
+) -> str:
     if len(goal) > MAX_PROMPT:
         raise ValueError("Goal is too long")
+    if not os.environ.get("FLOCK_BRIDGE_TOKEN", "").strip():
+        raise ModelError("FLOCK MSI bridge credentials are unavailable; no model request was sent")
     models = list_models()
     exact = next((m for m in models if m.name == model), None)
     if exact is None:
         raise ModelError(f"Exact local model {model!r} is not installed; Flock never pulls models")
-    raw = _request("chat", {
+    _request("mode", {}, cancel)
+    submitted = _request("submit", {
         "model": model,
-        "stream": True,
-        "think": False,
-        "options": {"num_ctx": 4096, "num_predict": 768},
         "messages": [
             {"role": "system", "content": "Answer the user's request directly. You have no tools. Never claim that you ran code or changed files."},
             {"role": "user", "content": goal},
         ],
-    }, cancel)
-    if cancel and cancel():
-        raise Cancelled()
+    }, idempotency_key=idempotency_key)
     try:
-        # stream=True uses Ollama's newline-delimited JSON protocol. Accept a
-        # single JSON object too for compatibility with older local runtimes.
-        records = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        submitted_data = json.loads(submitted)
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise ModelError("Ollama returned malformed chat JSON") from exc
-    if not records or any(not isinstance(record, dict) for record in records):
-        raise ModelError("Ollama chat response must contain JSON objects")
-    answer_parts: list[str] = []
-    completed = False
-    for response in records:
-        response_model = response.get("model")
-        if response_model != model:
-            raise ModelError("Ollama responded with a different model identity")
-        msg = response.get("message")
-        if msg is not None:
-            if not isinstance(msg, dict):
-                raise ModelError("Ollama returned a malformed chat message")
-            content = msg.get("content", "")
-            if not isinstance(content, str):
-                raise ModelError("Ollama returned malformed answer content")
-            answer_parts.append(content)
-        if response.get("done") is True:
-            if response.get("done_reason") == "length":
-                raise ModelError("Ollama answer was incomplete; resume to retry")
-            completed = True
-    answer = "".join(answer_parts)
-    if not answer.strip():
-        raise ModelError("Ollama returned an empty or malformed answer")
-    if not completed:
-        raise ModelError("Ollama answer was incomplete; resume to retry")
-    return answer
+        raise ModelError("The MSI bridge returned malformed submission JSON") from exc
+    if not isinstance(submitted_data, dict) or not isinstance(submitted_data.get("job_id"), str):
+        raise ModelError("The MSI bridge returned an invalid job identity")
+    job_id = submitted_data["job_id"]
+    if submitted_data.get("status") not in {"queued", "running", "completed"}:
+        raise ModelError("The MSI bridge rejected the job state")
+    deadline = time.monotonic() + 180
+    cancel_sent = False
+    while time.monotonic() < deadline:
+        if cancel and cancel() and not cancel_sent:
+            _request("cancel", {}, job_id=job_id)
+            cancel_sent = True
+        raw = _request("status", None, job_id=job_id)
+        try:
+            status = json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise ModelError("The MSI bridge returned malformed status JSON") from exc
+        if not isinstance(status, dict) or status.get("model") != model:
+            raise ModelError("The MSI bridge returned a different model identity")
+        state = status.get("status")
+        if state == "completed":
+            result = status.get("result")
+            if not isinstance(result, str) or not result.strip():
+                raise ModelError("The MSI bridge completed without a valid answer")
+            if len(result.encode("utf-8")) > MAX_RESPONSE:
+                raise ModelError("The MSI bridge answer exceeded the 2 MB limit")
+            return result
+        if state == "cancelled":
+            raise Cancelled()
+        if state == "failed":
+            raise ModelError("The MSI bridge model request failed or returned an invalid reply")
+        if state == "uncertain":
+            raise ModelError("The MSI bridge has uncertain work after coordinator recovery; GPU admission remains fenced")
+        if state not in {"queued", "running", "cancelling"}:
+            raise ModelError("The MSI bridge returned an unknown job state")
+        if cancel_sent and state == "cancelling":
+            time.sleep(0.5)
+            continue
+        time.sleep(0.5)
+    raise ModelError("The MSI bridge request timed out; its GPU reservation remains with the coordinator")
 
 
 def simulated_answer(goal: str) -> str:

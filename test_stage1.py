@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import io
 import os
 import sqlite3
 import subprocess
@@ -11,8 +12,9 @@ import tempfile
 import threading
 import time
 import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import unittest
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -26,23 +28,36 @@ from flock_app import finish, replay
 from flock_app import cli
 from flock_app import backups
 from flock_app import memory
+from flock_app import personas
 from flock_app import llama_cpp
 from flock_app import studio
 from flock_app import web
 from flock_app import workers
+from fixtures.admission_harness import (
+    AdmissionBusy,
+    AdmissionDenied,
+    AdmissionFenced,
+    FakeAdmissionController,
+    FakeCancelled,
+    FakeGPUBackend,
+)
+from fixtures.fake_model_server import FakeHttpAdmissionAdapter, FakeLocalModelServer
 from flock_app.jobs import JobBusy, cancel, run_job
-from flock_app.runner import Cancelled, ModelError, RateLimited, _request, generate
+from flock_app.runner import Cancelled, ModelError, ModelInfo, RateLimited, _request, generate
 
 
 class Stage1Tests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
+        self.bridge_env = patch.dict(os.environ, {"FLOCK_BRIDGE_TOKEN": "fixture-only-token"})
+        self.bridge_env.start()
         self.path = Path(self.temp.name) / "test.sqlite3"
         con = db.connect(self.path)
         self.job = db.create_job(con, "fixture", "Say hello", "tiny")
         con.close()
 
     def tearDown(self) -> None:
+        self.bridge_env.stop()
         self.temp.cleanup()
 
     def test_job_intent_step_and_event_roll_back_as_one_transaction(self) -> None:
@@ -91,15 +106,33 @@ os._exit(23)
             self.assertEqual(run_job(self.path, self.job), "hello")
             self.assertEqual(run_job(self.path, self.job), "hello")
             model.assert_called_once()
+            self.assertEqual(model.call_args.kwargs["idempotency_key"], f"flock-job-{self.job}")
         con = db.connect(self.path)
         row = con.execute("SELECT state,result FROM jobs WHERE id=?", (self.job,)).fetchone()
         self.assertEqual(tuple(row), ("done", "hello"))
         con.close()
 
+    def test_simulated_cli_recovery_works_in_unicode_data_path_without_model_calls(self) -> None:
+        data_dir = Path(self.temp.name) / "fløck-验证"
+        goal = "Keep this synthetic goal unchanged across resume."
+        output = io.StringIO()
+        with patch("flock_app.jobs.generate", side_effect=AssertionError("simulated recovery must not call a model")), redirect_stdout(output):
+            self.assertEqual(cli.main(["--data-dir", str(data_dir), "ask", goal, "--model", "fixture", "--simulate"]), 0)
+            self.assertEqual(cli.main(["--data-dir", str(data_dir), "resume", "1"]), 0)
+
+        self.assertIn("SIMULATED; no model call", output.getvalue())
+        self.assertIn("Already done; no new model call.", output.getvalue())
+        with closing(db.connect(data_dir / "flock.sqlite3")) as con:
+            row = con.execute("SELECT goal,state,result FROM jobs WHERE id=1").fetchone()
+            self.assertEqual(row["goal"], goal)
+            self.assertEqual(row["state"], "done")
+            self.assertIn("SIMULATED fixture response", row["result"])
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], 1)
+
     def test_duplicate_resume_cannot_claim_live_lease(self) -> None:
         started, release = threading.Event(), threading.Event()
 
-        def slow(*_args):
+        def slow(*_args, **_kwargs):
             started.set()
             release.wait(2)
             return "ok"
@@ -117,7 +150,7 @@ os._exit(23)
     def test_cancellation_fences_off_late_output(self) -> None:
         started, release = threading.Event(), threading.Event()
 
-        def slow(*_args):
+        def slow(*_args, **_kwargs):
             started.set()
             release.wait(2)
             return "must not be saved"
@@ -144,37 +177,30 @@ os._exit(23)
         self.assertIsNone(row["result"])
 
     def test_malformed_json_is_rejected(self) -> None:
-        with patch("flock_app.runner._request", side_effect=[b'{"models":[{"name":"tiny"}]}', b"{"]):
-            with self.assertRaisesRegex(ModelError, "malformed chat JSON"):
+        with patch("flock_app.runner._request", side_effect=[
+            b'{"models":[{"name":"tiny"}]}', b"{}", b'{"job_id":"job-1","status":"queued"}', b"{"
+        ]):
+            with self.assertRaisesRegex(ModelError, "malformed status JSON"):
                 generate("hello", "tiny")
 
     def test_model_identity_and_completion_are_validated(self) -> None:
-        response = {"model": "other", "message": {"content": "answer"}, "done": True}
-        with patch("flock_app.runner._request", side_effect=[b'{"models":[{"name":"tiny"}]}', json.dumps(response).encode()]):
+        response = {"model": "other", "status": "completed", "result": "answer"}
+        with patch("flock_app.runner._request", side_effect=[b'{"models":[{"name":"tiny"}]}', b"{}", b'{"job_id":"job-1","status":"queued"}', json.dumps(response).encode()]):
             with self.assertRaisesRegex(ModelError, "different model identity"):
                 generate("hello", "tiny")
         response["model"] = "tiny"
-        response["done"] = False
-        with patch("flock_app.runner._request", side_effect=[b'{"models":[{"name":"tiny"}]}', json.dumps(response).encode()]):
-            with self.assertRaisesRegex(ModelError, "incomplete"):
-                generate("hello", "tiny")
-        response.pop("model")
-        response["done"] = True
-        with patch("flock_app.runner._request", side_effect=[b'{"models":[{"name":"tiny"}]}', json.dumps(response).encode()]):
-            with self.assertRaisesRegex(ModelError, "different model identity"):
+        response["result"] = ""
+        with patch("flock_app.runner._request", side_effect=[b'{"models":[{"name":"tiny"}]}', b"{}", b'{"job_id":"job-1","status":"queued"}', json.dumps(response).encode()]):
+            with self.assertRaisesRegex(ModelError, "valid answer"):
                 generate("hello", "tiny")
 
-    def test_streamed_chat_chunks_accumulate_and_use_bounded_completion(self) -> None:
-        chunks = [
-            {"model": "tiny", "message": {"content": "LOCAL_"}, "done": False},
-            {"model": "tiny", "message": {"content": "OK"}, "done": True, "done_reason": "stop"},
-        ]
-        stream = b"\n".join(json.dumps(chunk).encode() for chunk in chunks)
-        with patch("flock_app.runner._request", side_effect=[b'{"models":[{"name":"tiny"}]}', stream]) as request:
+    def test_bridge_submission_and_caller_scoped_completion(self) -> None:
+        status = {"model": "tiny", "status": "completed", "result": "LOCAL_OK"}
+        with patch("flock_app.runner._request", side_effect=[b'{"models":[{"name":"tiny"}]}', b"{}", b'{"job_id":"job-1","status":"queued"}', json.dumps(status).encode()]) as request:
             self.assertEqual(generate("hello", "tiny"), "LOCAL_OK")
-        payload = request.call_args_list[1].args[1]
-        self.assertIs(payload["stream"], True)
-        self.assertIs(payload["think"], False)
+        payload = request.call_args_list[2].args[1]
+        self.assertEqual(payload["model"], "tiny")
+        self.assertEqual(request.call_args_list[2].kwargs["idempotency_key"], None)
 
     def test_outage_waits_for_model_and_preserves_goal(self) -> None:
         with patch("flock_app.jobs.generate", side_effect=ModelError("Ollama is unreachable")):
@@ -219,7 +245,7 @@ os._exit(23)
                 pass
         connection = Connection()
         checks = iter((False, True))
-        with patch("flock_app.runner.http.client.HTTPConnection", return_value=connection):
+        with patch.dict(os.environ, {"FLOCK_BRIDGE_TOKEN": "test-token"}), patch("flock_app.runner.http.client.HTTPConnection", return_value=connection):
             with self.assertRaises(Cancelled):
                 _request("chat", {"model": "tiny"}, lambda: next(checks))
 
@@ -235,10 +261,15 @@ os._exit(23)
             def close(self):
                 closed.set()
         connection = Connection()
-        with patch("flock_app.runner.http.client.HTTPConnection", return_value=connection):
+        with patch.dict(os.environ, {"FLOCK_BRIDGE_TOKEN": "test-token"}), patch("flock_app.runner.http.client.HTTPConnection", return_value=connection):
             with self.assertRaises(Cancelled):
                 _request("chat", {"model": "tiny"}, headers_waiting.is_set)
         self.assertTrue(closed.is_set())
+
+    def test_direct_ollama_backend_is_rejected_for_flock_jobs(self) -> None:
+        with patch.dict(os.environ, {"FLOCK_MODEL_BACKEND": "ollama"}):
+            with self.assertRaisesRegex(ModelError, "admission bridge"):
+                _request("tags", None)
 
     def test_429_records_retry_after_and_parks_route(self) -> None:
         retry_time = time.time() + 30
@@ -268,6 +299,133 @@ os._exit(23)
         con.close()
         self.assertEqual(tuple(row), ("done", "fresh"))
         self.assertNotEqual(fence, "old")
+
+
+class AdmissionHarnessTests(unittest.TestCase):
+    """Synthetic shared-GPU gate contract; does not exercise live callers."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.temp.name) / "fake-admission.sqlite3"
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    @staticmethod
+    def _launch(outcomes: dict[str, object], name: str, callback) -> threading.Thread:
+        def invoke() -> None:
+            try:
+                outcomes[name] = callback()
+            except BaseException as exc:
+                outcomes[name] = exc
+
+        thread = threading.Thread(target=invoke, name=f"fixture-{name}", daemon=True)
+        thread.start()
+        return thread
+
+    def test_simultaneous_tower_flock_and_supermemory_fixtures_share_one_slot(self) -> None:
+        gate, backend = FakeAdmissionController(self.db_path), FakeGPUBackend()
+        callers = ("tower_chat", "flock_bridge", "supermemory")
+        outcomes: dict[str, object] = {}
+        start = threading.Barrier(len(callers) + 1)
+        threads = []
+        for index, caller in enumerate(callers):
+            request_id = f"parallel-{index}"
+            threads.append(self._launch(outcomes, request_id, lambda c=caller, r=request_id: (start.wait(), gate.run(c, r, "synthetic prompt", backend))[1]))
+        start.wait(2)
+
+        for expected_count in range(1, len(callers) + 1):
+            self.assertTrue(backend.wait_started(expected_count), f"only {expected_count - 1} requests reached fake backend")
+            request_id = backend.started[expected_count - 1]
+            self.assertEqual(backend.active, 1)
+            backend.release(request_id)
+
+        for thread in threads:
+            thread.join(2)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(backend.max_active, 1)
+        self.assertEqual(len(backend.started), len(callers))
+        self.assertEqual(len(outcomes), len(callers))
+        self.assertTrue(all(isinstance(value, str) and value.startswith("SIMULATED:") for value in outcomes.values()))
+
+    def test_cancel_keeps_gpu_slot_until_fake_backend_acknowledges_stop(self) -> None:
+        gate, backend = FakeAdmissionController(self.db_path), FakeGPUBackend()
+        outcomes: dict[str, object] = {}
+        first = self._launch(outcomes, "cancelled", lambda: gate.run("flock_bridge", "cancelled", "first", backend))
+        self.assertTrue(backend.wait_started(1))
+        backend.cancel("cancelled")
+        second = self._launch(outcomes, "next", lambda: gate.run("tower_chat", "next", "second", backend))
+        self.assertTrue(gate.wait_for_waiters(1), "second caller never waited on the held reservation")
+        self.assertEqual(backend.started, ["cancelled"])
+        self.assertEqual(backend.active, 1)
+
+        backend.release("cancelled")
+        self.assertTrue(backend.wait_started(2))
+        backend.release("next")
+        first.join(2)
+        second.join(2)
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertIsInstance(outcomes["cancelled"], FakeCancelled)
+        self.assertEqual(outcomes["next"], "SIMULATED:tower_chat:second")
+        self.assertEqual(backend.max_active, 1)
+
+    def test_duplicate_submit_reuses_committed_fixture_result(self) -> None:
+        gate, backend = FakeAdmissionController(self.db_path), FakeGPUBackend()
+        outcomes: dict[str, object] = {}
+        first = self._launch(outcomes, "first", lambda: gate.run("flock_bridge", "same-id", "one generation", backend))
+        self.assertTrue(backend.wait_started(1))
+        duplicate = self._launch(outcomes, "duplicate", lambda: gate.run("flock_bridge", "same-id", "one generation", backend))
+        self.assertTrue(gate.wait_for_waiters(1))
+        backend.release("same-id")
+        first.join(2)
+        duplicate.join(2)
+        self.assertFalse(first.is_alive())
+        self.assertFalse(duplicate.is_alive())
+        self.assertEqual(outcomes["first"], "SIMULATED:flock_bridge:one generation")
+        self.assertEqual(outcomes["duplicate"], outcomes["first"])
+        self.assertEqual(backend.started, ["same-id"])
+        self.assertEqual(backend.max_active, 1)
+        with self.assertRaisesRegex(AdmissionDenied, "different caller scope"):
+            gate.run("tower_chat", "same-id", "must not inherit another caller result", backend)
+
+    def test_restart_fences_uncertain_gpu_work_until_fake_idle_proof(self) -> None:
+        old_gate, backend = FakeAdmissionController(self.db_path), FakeGPUBackend()
+        outcomes: dict[str, object] = {}
+        old_request = self._launch(outcomes, "old", lambda: old_gate.run("flock_bridge", "old-request", "old", backend))
+        self.assertTrue(backend.wait_started(1))
+        fence = old_gate.current_fence()
+        self.assertIsNotNone(fence)
+
+        restarted_gate = FakeAdmissionController(self.db_path)
+        with self.assertRaisesRegex(AdmissionBusy, "uncertain after controller restart"):
+            restarted_gate.run("tower_chat", "new-request", "new", backend)
+        self.assertEqual(backend.started, ["old-request"])
+
+        backend.release("old-request")
+        old_request.join(2)
+        self.assertFalse(old_request.is_alive())
+        self.assertIsInstance(outcomes["old"], AdmissionFenced, "old controller completion must not clear restarted reservation")
+        self.assertTrue(backend.wait_active(0))
+        with self.assertRaisesRegex(AdmissionBusy, "still active"):
+            restarted_gate.recover_if_idle(fence or "", backend_idle=False)
+        restarted_gate.recover_if_idle(fence or "", backend_idle=backend.is_idle())
+
+        new_request = self._launch(outcomes, "new", lambda: restarted_gate.run("tower_chat", "new-request", "new", backend))
+        self.assertTrue(backend.wait_started(2))
+        backend.release("new-request")
+        new_request.join(2)
+        self.assertFalse(new_request.is_alive())
+        self.assertEqual(outcomes["new"], "SIMULATED:tower_chat:new")
+        self.assertEqual(backend.max_active, 1)
+
+    def test_direct_ollama_and_unknown_callers_are_fail_closed(self) -> None:
+        gate, backend = FakeAdmissionController(self.db_path), FakeGPUBackend()
+        for caller in ("direct_ollama", "unregistered_client"):
+            with self.subTest(caller=caller), self.assertRaisesRegex(AdmissionDenied, "not registered"):
+                gate.run(caller, f"rejected-{caller}", "synthetic", backend)
+        self.assertEqual(backend.started, [])
+        self.assertEqual(backend.max_active, 0)
 
 
 class Stage2Tests(unittest.TestCase):
@@ -610,6 +768,53 @@ class Stage4AStudioTests(unittest.TestCase):
         self.assertTrue(fake.cancelled)
 
 
+class PortablePersonaTests(unittest.TestCase):
+    def test_room_m_consensus_fixture_and_draft_only_mogel_boundaries(self) -> None:
+        consensus = personas.synthetic_consensus_pack()
+        prompt, included = personas.build_prompt(consensus)
+        self.assertIn("Verdict-first arbiter", prompt)
+        self.assertIn("cannot authorize a real action", prompt)
+        self.assertIn("No tools are available", prompt)
+        self.assertIn("room_m_shared_rules", included)
+        mogel = dict(consensus)
+        mogel.update({"name": "Synthetic Mogel", "seat": "Mogel", "role": personas.ROOM_M_SEATS["Mogel"], "source": "owner_reviewed"})
+        prompt, _ = personas.build_prompt(mogel)
+        self.assertIn("no repository writes or deployment", prompt)
+        self.assertIn("Return drafts for human review", prompt)
+        self.assertNotIn("execute a tool", prompt.lower())
+
+    def test_strict_schema_rejects_paths_urls_unknown_fields_and_non_owner_sources(self) -> None:
+        profile = personas.synthetic_consensus_pack()
+        for field, value in (("voice", "Read https://example.invalid"), ("shared_notes", [r"C:\private\plan.txt"])):
+            changed = dict(profile); changed[field] = value
+            with self.subTest(field=field), self.assertRaises(personas.PersonaError):
+                personas.validate_profile(changed, allow_synthetic=True)
+        changed = dict(profile); changed["preferences"] = ["See /home/james/notes"]
+        with self.assertRaises(personas.PersonaError): personas.validate_profile(changed, allow_synthetic=True)
+        changed = dict(profile); changed["unexpected"] = "ignored?"
+        with self.assertRaises(personas.PersonaError): personas.validate_profile(changed, allow_synthetic=True)
+        with self.assertRaises(personas.PersonaError): personas.validate_profile(profile)
+        with self.assertRaises(personas.PersonaError): personas.validate_profile('{"version":1,"version":1}')
+
+    def test_private_notes_are_excluded_unless_explicitly_selected(self) -> None:
+        profile = personas.synthetic_consensus_pack()
+        profile["private_notes"] = ["Synthetic private note sentinel"]
+        prompt, included = personas.build_prompt(profile)
+        self.assertNotIn("Synthetic private note sentinel", prompt)
+        self.assertIn("private_notes: excluded", included)
+        prompt, included = personas.build_prompt(profile, include_private=True)
+        self.assertIn("Synthetic private note sentinel", prompt)
+        self.assertIn("private_notes", included)
+
+    def test_modelfile_requires_exact_explicit_safe_model_name(self) -> None:
+        profile = personas.synthetic_consensus_pack()
+        with self.assertRaises(personas.PersonaError): personas.build_modelfile(profile, "")
+        with self.assertRaises(personas.PersonaError): personas.build_modelfile(profile, "model\nRUN malicious")
+        result = personas.build_modelfile(profile, "fixture-model:small")
+        self.assertTrue(result.startswith("FROM fixture-model:small\n"))
+        self.assertIn("SYSTEM \"\"\"", result)
+
+
 class Stage5DeskTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -627,7 +832,6 @@ class Stage5DeskTests(unittest.TestCase):
         self.temp.cleanup()
 
     def call(self, method: str, path: str, body: object | None = None, *, origin: str | None = None, cookie: str | None = None, csrf: str | None = None, host: str | None = None):
-        connection = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=3)
         headers = {}
         if origin is not None:
             headers["Origin"] = origin
@@ -640,12 +844,19 @@ class Stage5DeskTests(unittest.TestCase):
         payload = json.dumps(body).encode("utf-8") if body is not None else None
         if payload is not None:
             headers["Content-Type"] = "application/json"
-        connection.request(method, path, body=payload, headers=headers)
-        response = connection.getresponse()
-        data = response.read()
-        result = (response.status, response.getheaders(), data)
-        connection.close()
-        return result
+        attempts = 3 if method == "GET" else 1
+        for attempt in range(attempts):
+            connection = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=10)
+            try:
+                connection.request(method, path, body=payload, headers=headers)
+                response = connection.getresponse()
+                return response.status, response.getheaders(), response.read()
+            except (OSError, http.client.HTTPException):
+                if attempt + 1 == attempts:
+                    raise
+                time.sleep(0.05)
+            finally:
+                connection.close()
 
     def login(self) -> None:
         status, headers, body = self.call("POST", "/api/login", {"token": "one-time-test-code"}, origin=self.origin)
@@ -677,6 +888,65 @@ class Stage5DeskTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("Max-Age=0", next(value for key, value in headers if key.lower() == "set-cookie"))
 
+    def test_persona_synthetic_preview_export_save_clear_and_remove_stay_local(self) -> None:
+        self.login()
+        status, _, body = self.call("GET", "/api/personas/seats", cookie=self.cookie)
+        self.assertEqual(status, 200)
+        seats = json.loads(body)["seats"]
+        self.assertEqual([item["name"] for item in seats], ["Consensus", "Mogel", "Mogelsearch", "Customer", "Traffic", "Trader"])
+        self.assertTrue(all(item["state"].endswith("preview only") for item in seats))
+
+        def post(path, payload):
+            return self.call("POST", path, payload, origin=self.origin, cookie=self.cookie, csrf=self.csrf)
+
+        status, _, body = post("/api/personas/demo", {})
+        self.assertEqual(status, 200)
+        self.assertFalse(json.loads(body)["active"])
+        self.assertFalse(json.loads(body)["persisted"])
+        status, _, body = post("/api/personas/save", {"profile_digest": "x", "confirm_review": True})
+        self.assertEqual(status, 400, "save requires a preview of this exact profile")
+
+        status, _, body = post("/api/personas/preview", {"task": "synthetic task only", "include_private": False, "model_label": "fixture label"})
+        self.assertEqual(status, 200)
+        preview = json.loads(body)
+        self.assertIn("This is user-supplied", preview["prompt"])
+        self.assertIn("brief → Consensus verdict → proposed build → Customer test → Traffic draft", preview["prompt"])
+        self.assertIn("Current task supplied for this preview only", preview["prompt"])
+        self.assertEqual(preview["receipt"]["external_requests"], 0)
+        self.assertFalse(preview["receipt"]["active_on_jobs"])
+
+        status, _, _ = post("/api/personas/export", {"profile_digest": preview["profile_digest"], "preview_digest": "wrong", "format": "txt", "model": "display-only"})
+        self.assertEqual(status, 400)
+        status, _, exported = post("/api/personas/export", {"profile_digest": preview["profile_digest"], "preview_digest": preview["digest"], "format": "txt", "model": "display-only"})
+        self.assertEqual(status, 200)
+        self.assertEqual(exported.decode("utf-8"), preview["prompt"])
+        status, _, body = post("/api/personas/save", {"profile_digest": preview["profile_digest"], "confirm_review": True})
+        self.assertEqual(status, 200)
+        saved_id = json.loads(body)["saved"]["id"]
+        self.assertEqual(len(list((Path(self.temp.name) / "personas").glob("*.json"))), 1)
+        status, _, _ = post("/api/personas/clear", {})
+        self.assertEqual(status, 200)
+        self.assertFalse(self.server._persona_profiles)
+        status, _, body = post("/api/personas/remove", {"profile_id": saved_id, "confirm_remove": True})
+        self.assertEqual(status, 200)
+        self.assertEqual(list((Path(self.temp.name) / "personas").glob("*.json")), [])
+        with closing(db.connect(self.server.database)) as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM jobs").fetchone()[0], 0)
+        self.assertEqual(self.server._handover_approvals, {})
+
+    def test_persona_session_data_is_cleared_when_session_expires(self) -> None:
+        self.login()
+        status, _, _ = self.call("POST", "/api/personas/demo", {}, origin=self.origin, cookie=self.cookie, csrf=self.csrf)
+        self.assertEqual(status, 200)
+        session_id = self.cookie.split("=", 1)[1]
+        with self.server._sessions_lock:
+            csrf, _expiry = self.server._sessions[session_id]
+            self.server._sessions[session_id] = (csrf, time.time() - 1)
+        status, _, _ = self.call("GET", "/api/personas/saved", cookie=self.cookie)
+        self.assertEqual(status, 401)
+        self.assertNotIn(session_id, self.server._persona_profiles)
+        self.assertNotIn(session_id, self.server._persona_previews)
+
     def test_authenticated_resume_is_explicit_single_worker_and_events_deduplicate(self) -> None:
         con = db.connect(self.server.database)
         job_id = db.create_job(con, "desk-test", "A local fixture job", "fixture", simulated=True)
@@ -684,7 +954,7 @@ class Stage5DeskTests(unittest.TestCase):
         self.login()
         with patch("flock_app.web.run_job") as run:
             started, release = threading.Event(), threading.Event()
-            def slow(*_args):
+            def slow(*_args, **_kwargs):
                 started.set()
                 release.wait(2)
             run.side_effect = slow
@@ -952,6 +1222,113 @@ class Stage6ConnectionsTests(unittest.TestCase):
         self.assertTrue(reply["requires_review"])
         self.assertEqual(reply["origin"], "manual_unverified:chatgpt")
 
+    def test_openai_responses_adapter_sends_exact_approved_payload_to_loopback_fixture(self) -> None:
+        received: list[tuple[dict[str, str], dict[str, object]]] = []
+        class FixtureHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                received.append(({key.lower(): value for key, value in self.headers.items()}, json.loads(raw)))
+                body = json.dumps({"id": "resp_fixture", "model": "test-model", "output": [{"type": "message", "content": [{"type": "output_text", "text": "fixture answer"}]}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args):
+                return
+
+        fixture = ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler)
+        thread = threading.Thread(target=fixture.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        try:
+            adapter = connections.OpenAIResponsesAdapter(clock=lambda: 100)
+            prepared = adapter.prepare("test-model", "Exact objective", ("Only this approved excerpt",))
+            approval, _ = adapter.approve(prepared, prepared.digest)
+            result = adapter.send_loopback_fixture(prepared, approval, f"http://127.0.0.1:{fixture.server_port}/v1/responses")
+            self.assertEqual(result, "fixture answer")
+            self.assertEqual(received[0][0]["authorization"], "Bearer fixture-only")
+            self.assertEqual(received[0][1], prepared.payload)
+            self.assertEqual(prepared.payload["model"], "test-model")
+            self.assertEqual(prepared.payload["store"], False)
+            self.assertEqual(adapter.fixture_requests, 1)
+            with self.assertRaisesRegex(PermissionError, "already used"):
+                adapter.send_loopback_fixture(prepared, approval, f"http://127.0.0.1:{fixture.server_port}/v1/responses")
+        finally:
+            fixture.shutdown()
+            fixture.server_close()
+            thread.join(2)
+
+    def test_openai_fixture_429_is_not_retried(self) -> None:
+        requests: list[int] = []
+        class LimitedHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                requests.append(1)
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                body = b'{"error":"rate limited"}'
+                self.send_response(429)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args):
+                return
+
+        fixture = ThreadingHTTPServer(("127.0.0.1", 0), LimitedHandler)
+        thread = threading.Thread(target=fixture.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        try:
+            adapter = connections.OpenAIResponsesAdapter()
+            prepared = adapter.prepare("test-model", "Synthetic objective")
+            approval, _ = adapter.approve(prepared, prepared.digest)
+            with self.assertRaisesRegex(ValueError, "HTTP 429; no retry"):
+                adapter.send_loopback_fixture(prepared, approval, f"http://127.0.0.1:{fixture.server_port}/v1/responses")
+            self.assertEqual(requests, [1])
+            self.assertEqual(adapter.fixture_requests, 1)
+        finally:
+            fixture.shutdown()
+            fixture.server_close()
+            thread.join(2)
+
+    def test_openai_consent_binds_model_and_payload_and_live_dispatch_is_locked(self) -> None:
+        adapter = connections.OpenAIResponsesAdapter(clock=lambda: 100)
+        mutable = adapter.prepare("model-a", "Synthetic request")
+        mutable_approval, _ = adapter.approve(mutable, mutable.digest)
+        mutable.payload["model"] = "model-b"
+        with self.assertRaisesRegex(PermissionError, "payload changed after preview"):
+            adapter.dispatch(mutable, mutable_approval)
+
+        prepared = adapter.prepare("model-a", "Synthetic request")
+        approval, _ = adapter.approve(prepared, prepared.digest)
+        changed_model = adapter.prepare("model-b", "Synthetic request")
+        with self.assertRaisesRegex(PermissionError, "changed"):
+            adapter.dispatch(changed_model, approval)
+        with self.assertRaisesRegex(PermissionError, "no verified hard zero-spend"):
+            adapter.dispatch(prepared, approval)
+        with self.assertRaisesRegex(PermissionError, "already used"):
+            adapter.dispatch(prepared, approval)
+        with self.assertRaisesRegex(PermissionError, "loopback"):
+            adapter.send_loopback_fixture(prepared, "unused", "https://api.openai.com/v1/responses")
+        with self.assertRaisesRegex(PermissionError, "loopback"):
+            adapter.send_loopback_fixture(prepared, "unused", "http://localhost:1234/v1/responses")
+
+        now = [50.0]
+        expiring = connections.OpenAIResponsesAdapter(clock=lambda: now[0])
+        request = expiring.prepare("model-a", "Short approval")
+        token, _ = expiring.approve(request, request.digest, ttl_seconds=1)
+        now[0] += 2
+        with self.assertRaisesRegex(PermissionError, "expired"):
+            expiring.dispatch(request, token)
+
+    def test_openai_route_refuses_private_and_invalid_inputs(self) -> None:
+        adapter = connections.OpenAIResponsesAdapter()
+        with self.assertRaisesRegex(PermissionError, "private work"):
+            adapter.prepare("model-a", "secret", private=True)
+        with self.assertRaisesRegex(ValueError, "exact configured"):
+            adapter.prepare("", "objective")
+        with self.assertRaisesRegex(ValueError, "20,000 character limit"):
+            adapter.prepare("model-a", "x" * 20_001)
+
 class Stage6WebHandoverTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -984,6 +1361,271 @@ class Stage6WebHandoverTests(unittest.TestCase):
         result = response.status, json.loads(response.read())
         connection.close()
         return result
+
+    def call_get(self, path: str):
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=3)
+        connection.request("GET", path, headers={"Cookie": self.cookie})
+        response = connection.getresponse()
+        result = response.status, json.loads(response.read())
+        connection.close()
+        return result
+
+    def test_local_route_picker_lists_named_host_and_starts_only_exact_installed_model(self) -> None:
+        with patch("flock_app.web.list_models", return_value=[ModelInfo("local-fixture", 1234, "a" * 64)]):
+            status, options = self.call_get("/api/model-routes")
+            self.assertEqual(status, 200)
+            self.assertEqual(options["default"]["host_id"], "msi")
+            self.assertEqual(options["default"]["provider"], "Tower-admitted local Ollama · locality unverified")
+            self.assertEqual([item["name"] for item in options["models"]], ["local-fixture"])
+            self.assertEqual(options["cloud"]["provider"], "OpenAI API")
+            self.assertEqual(options["routes"][0]["host_id"], "msi")
+            status, missing = self.call("/api/tasks", {"provider": "local", "host_id": "msi", "model": "missing", "project": "fixture", "goal": "synthetic", "sensitivity": "ordinary"})
+            self.assertEqual(status, 409)
+            self.assertIn("no pull", missing["error"])
+            status, malformed = self.call("/api/tasks", {"provider": "local", "host_id": "msi", "model": "local-fixture", "project": "fixture", "goal": "synthetic", "sensitivity": []})
+            self.assertEqual(status, 400)
+            status, blocked_private = self.call("/api/tasks", {"provider": "local", "host_id": "msi", "model": "local-fixture", "project": "fixture", "goal": "private synthetic", "sensitivity": "sensitive"})
+            self.assertEqual(status, 403)
+            self.assertIn("Sensitive/private", blocked_private["error"])
+
+        done = threading.Event()
+        with patch("flock_app.web.list_models", return_value=[ModelInfo("local-fixture", 1234, "a" * 64)]), patch("flock_app.jobs.generate", return_value="LOCAL_PROVIDER_FIXTURE") as model:
+            status, accepted = self.call("/api/tasks", {"provider": "local", "host_id": "msi", "model": "local-fixture", "project": "fixture", "goal": "synthetic local objective", "sensitivity": "ordinary"})
+            self.assertEqual(status, 202)
+            self.assertEqual(accepted["host"], "This computer (MSI)")
+            self.assertEqual(accepted["provider"], "Tower-admitted local Ollama · locality unverified")
+            self.assertEqual(accepted["model"], "local-fixture")
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                con = db.connect(self.server.database)
+                row = con.execute("SELECT state,result FROM jobs WHERE id=?", (accepted["job"],)).fetchone()
+                con.close()
+                if row and row["state"] == "done":
+                    done.set(); break
+                time.sleep(0.01)
+            self.assertTrue(done.is_set())
+            self.assertEqual(row["result"], "LOCAL_PROVIDER_FIXTURE")
+            model.assert_called_once()
+
+    def test_injected_http_fixture_is_labeled_and_bound_across_restart_and_cancel(self) -> None:
+        fake_server = FakeLocalModelServer()
+        self.addCleanup(fake_server.close)
+        adapter = FakeHttpAdmissionAdapter(fake_server.host, fake_server.port)
+        self.server.model_adapter = adapter
+
+        status, routes = self.call_get("/api/model-routes")
+        self.assertEqual(status, 200)
+        self.assertEqual(routes["default"]["provider"], adapter.provider_label)
+        self.assertEqual([model["name"] for model in routes["models"]], [fake_server.model_name])
+        status, accepted = self.call("/api/tasks", {"provider": "local", "host_id": "msi", "model": fake_server.model_name, "project": "fixture", "goal": "Synthetic browser route contract", "sensitivity": "ordinary"})
+        self.assertEqual(status, 202)
+        self.assertEqual(accepted["provider"], adapter.provider_label)
+        self.assertEqual(accepted["adapter_key"], "test_fixture_http")
+
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            status, data = self.call_get("/api/jobs")
+            self.assertEqual(status, 200)
+            row = next((job for job in data["jobs"] if job["id"] == accepted["job"]), None)
+            if row and row["state"] in {"done", "failed", "waiting_for_model"}:
+                break
+            time.sleep(0.02)
+        self.assertIsNotNone(row)
+        self.assertEqual(row["state"], "done")
+        self.assertEqual(row["adapter_key"], "test_fixture_http")
+        self.assertEqual(row["provider"], adapter.provider_label)
+        self.assertIn("SIMULATED local fixture answer", row["result"])
+        self.assertEqual(len(fake_server.requests), 1)
+        self.assertEqual(fake_server.requests[0]["prompt"], "Synthetic browser route contract")
+
+        # A restarted desk has only the production Tower adapter. The durable
+        # fixture job cannot silently switch to Tower (or cloud) on resume.
+        with closing(db.connect(self.server.database)) as con:
+            second_id = db.create_job(con, "fixture", "synthetic restart block", fake_server.model_name, adapter_key=adapter.adapter_key)
+        restarted = web.DeskServer(0, self.temp.name, "restart-test-code")
+        try:
+            with patch("flock_app.jobs.generate") as production_model:
+                with self.assertRaisesRegex(ModelError, "No route switch was attempted"):
+                    run_job(restarted.database, second_id)
+                production_model.assert_not_called()
+            with closing(db.connect(self.server.database)) as con:
+                row = con.execute("SELECT state,adapter_key,reason FROM jobs WHERE id=?", (second_id,)).fetchone()
+                self.assertEqual((row["state"], row["adapter_key"]), ("waiting_for_model", "test_fixture_http"))
+                self.assertIn("No route switch", row["reason"])
+        finally:
+            restarted.server_close()
+
+        with closing(db.connect(self.server.database)) as con:
+            cancelled_id = db.create_job(con, "fixture", "synthetic cancelled before run", fake_server.model_name, adapter_key=adapter.adapter_key)
+        self.assertIn("Cancellation recorded", cancel(self.server.database, cancelled_id))
+        with self.assertRaises(Cancelled):
+            run_job(self.server.database, cancelled_id, model_adapter=adapter)
+        self.assertEqual(len(fake_server.requests), 1, "cancelled job cannot dispatch a new local or cloud request")
+        self.assertEqual(self.server.openai_routes.fixture_requests, 0)
+
+    def test_http_fixture_failure_timeout_and_missing_server_never_fall_back(self) -> None:
+        fake_server = FakeLocalModelServer()
+        self.addCleanup(fake_server.close)
+        adapter = FakeHttpAdmissionAdapter(fake_server.host, fake_server.port, timeout=0.05)
+        self.server.model_adapter = adapter
+
+        # The browser payload cannot select an adapter. The fixture is injected
+        # by this test harness, never selected through the Desk request body.
+        status, refused_selector = self.call("/api/tasks", {
+            "provider": "local", "host_id": "msi", "model": fake_server.model_name,
+            "project": "fixture", "goal": "synthetic", "sensitivity": "ordinary",
+            "adapter_key": "test_fixture_http",
+        })
+        self.assertEqual(status, 400)
+        self.assertIn("exactly provider, host", refused_selector["error"])
+
+        plans = [
+            (503, b'{"error":"synthetic backend unavailable"}', 0),
+            (200, b'{malformed-json', 0),
+            (200, b'{"model":"fixture-local:simulated","message":{"content":"SIMULATED slow"},"done":true}', 0.2),
+        ]
+        with patch("flock_app.jobs.generate", side_effect=AssertionError("fixture failure must never fall back to Tower")) as production_model:
+            for index, (http_status, payload, delay) in enumerate(plans):
+                fake_server.plan_chat_response(http_status, payload, delay=delay)
+                status, accepted = self.call("/api/tasks", {
+                    "provider": "local", "host_id": "msi", "model": fake_server.model_name,
+                    "project": "fixture-failure", "goal": f"synthetic failure {index}", "sensitivity": "ordinary",
+                })
+                self.assertEqual(status, 202)
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    with closing(db.connect(self.server.database)) as con:
+                        row = con.execute("SELECT state,result,reason FROM jobs WHERE id=?", (accepted["job"],)).fetchone()
+                    if row and row["state"] in {"waiting_for_model", "failed", "done"}:
+                        break
+                    time.sleep(0.01)
+                self.assertIsNotNone(row)
+                self.assertEqual(row["state"], "waiting_for_model", f"fixture case {index} must fail closed")
+                self.assertIsNone(row["result"])
+                self.assertTrue(row["reason"])
+                self.assertEqual(len(fake_server.requests), index + 1, "no retries or hidden fallback")
+            production_model.assert_not_called()
+        self.assertEqual(adapter.external_requests, 0)
+
+        # Once the fixture disappears, discovery reports unavailable and the
+        # normal Desk task route refuses before creating or dispatching a job.
+        fake_server.close()
+        status, unavailable = self.call_get("/api/model-routes")
+        self.assertEqual(status, 200)
+        self.assertFalse(unavailable["available"])
+        self.assertIn("fixture server unavailable", unavailable["reason"])
+        before = len(self.call_get("/api/jobs")[1]["jobs"])
+        status, rejected = self.call("/api/tasks", {
+            "provider": "local", "host_id": "msi", "model": fake_server.model_name,
+            "project": "fixture", "goal": "must not enqueue", "sensitivity": "ordinary",
+        })
+        self.assertEqual(status, 503)
+        self.assertIn("route unavailable", rejected["error"])
+        self.assertEqual(len(self.call_get("/api/jobs")[1]["jobs"]), before)
+
+    def test_http_fixture_desk_result_persists_after_restart_without_route_switch(self) -> None:
+        fake_server = FakeLocalModelServer()
+        self.addCleanup(fake_server.close)
+        adapter = FakeHttpAdmissionAdapter(fake_server.host, fake_server.port)
+        self.server.model_adapter = adapter
+        status, accepted = self.call("/api/tasks", {
+            "provider": "local", "host_id": "msi", "model": fake_server.model_name,
+            "project": "fixture-restart", "goal": "synthetic persisted answer", "sensitivity": "ordinary",
+        })
+        self.assertEqual(status, 202)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            with closing(db.connect(self.server.database)) as con:
+                row = con.execute("SELECT state,result,adapter_key FROM jobs WHERE id=?", (accepted["job"],)).fetchone()
+            if row and row["state"] == "done":
+                break
+            time.sleep(0.01)
+        self.assertEqual(row["state"], "done")
+        self.assertEqual(row["adapter_key"], "test_fixture_http")
+        expected_result = row["result"]
+        self.assertTrue(expected_result.startswith("SIMULATED local fixture answer"))
+        self.assertEqual(len(fake_server.requests), 1)
+
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(2)
+        restarted = web.DeskServer(0, self.temp.name, "fixture-restart-access")
+        restarted_thread = threading.Thread(target=restarted.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        restarted_thread.start()
+        try:
+            origin = f"http://127.0.0.1:{restarted.port}"
+            connection = http.client.HTTPConnection("127.0.0.1", restarted.port, timeout=3)
+            connection.request("POST", "/api/login", json.dumps({"token": "fixture-restart-access"}), {"Origin": origin, "Content-Type": "application/json"})
+            response = connection.getresponse()
+            self.assertEqual(response.status, 200)
+            cookie = next(value for key, value in response.getheaders() if key.lower() == "set-cookie").split(";", 1)[0]
+            csrf = json.loads(response.read())["csrf"]
+            connection.request("GET", "/api/jobs", headers={"Cookie": cookie})
+            response = connection.getresponse()
+            self.assertEqual(response.status, 200)
+            jobs = json.loads(response.read())["jobs"]
+            recovered = next(job for job in jobs if job["id"] == accepted["job"])
+            self.assertEqual(recovered["state"], "done")
+            self.assertEqual(recovered["result"], expected_result)
+            self.assertEqual(recovered["provider"], adapter.provider_label)
+            self.assertEqual(recovered["adapter_key"], adapter.adapter_key)
+            connection.close()
+
+            # A normal restarted Desk only has the Tower adapter. A completed
+            # fixture job is readable, and cannot be rerun through another route.
+            with patch("flock_app.jobs.generate", side_effect=AssertionError("completed fixture result must not replay")) as production_model:
+                self.assertEqual(run_job(restarted.database, accepted["job"]), expected_result)
+                production_model.assert_not_called()
+            self.assertEqual(len(fake_server.requests), 1)
+            self.assertEqual(restarted.model_adapter.adapter_key, "tower_admitted")
+        finally:
+            restarted.shutdown()
+            restarted.server_close()
+            restarted_thread.join(2)
+            self.server = restarted
+            self.thread = restarted_thread
+
+    def test_normal_launcher_does_not_offer_or_construct_test_fixture_route(self) -> None:
+        launcher = (Path(__file__).parent / "Start-Flock.ps1").read_text(encoding="utf-8")
+        cli_source = (Path(__file__).parent / "flock_app" / "cli.py").read_text(encoding="utf-8")
+        self.assertNotIn("test_fixture_http", launcher)
+        self.assertNotIn("test_fixture_http", cli_source)
+        self.assertIn("web.serve(args.port, args.data_dir, args.tailscale_host)", cli_source)
+        self.assertEqual(self.server.model_adapter.adapter_key, "tower_admitted")
+
+    def test_openai_route_preview_is_exact_digest_bound_and_send_fails_closed(self) -> None:
+        request = {"model": "configured-model", "objective": "Synthetic OpenAI request", "approved_context": ["One approved excerpt"], "private": False}
+        status, preview = self.call("/api/openai/preview", request)
+        self.assertEqual(status, 200)
+        self.assertEqual(preview["host"], "api.openai.com")
+        self.assertEqual(preview["provider"], "openai_api")
+        self.assertEqual(preview["payload"]["model"], "configured-model")
+        self.assertEqual(preview["payload"]["store"], False)
+        self.assertEqual(preview["external_requests"], 0)
+        self.assertEqual(preview["estimated_cost"], "unknown; no request sent")
+        status, approved = self.call("/api/openai/approve", {**request, "digest": preview["digest"]})
+        self.assertEqual(status, 200)
+        changed = {**request, "objective": "Changed after preview", "digest": preview["digest"], "approval_id": approved["approval_id"]}
+        status, rejected = self.call("/api/openai/send", changed)
+        self.assertEqual(status, 403)
+        self.assertIn("changed", rejected["error"])
+        locked = {**request, "digest": preview["digest"], "approval_id": approved["approval_id"]}
+        status, blocked = self.call("/api/openai/send", locked)
+        self.assertEqual(status, 403)
+        self.assertIn("no verified hard zero-spend", blocked["error"])
+        self.assertEqual(self.server.openai_routes.fixture_requests, 0)
+
+    def test_openai_private_scope_and_ui_never_offer_live_send_or_key_entry(self) -> None:
+        request = {"model": "configured-model", "objective": "Do not send private text", "approved_context": [], "private": True}
+        status, result = self.call("/api/openai/preview", request)
+        self.assertEqual(status, 403)
+        self.assertIn("private work", result["error"])
+        status, _, page = Stage5DeskTests.call(self, "GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn(b"OpenAI API \xc2\xb7 api.openai.com", page)
+        self.assertIn(b"Send \xe2\x80\x94 locked", page)
+        self.assertNotIn(b"openai-api-key", page.lower())
+        self.assertEqual(self.server.openai_routes.fixture_requests, 0)
 
     def packet(self) -> dict[str, object]:
         return {"objective": "Review one selected change", "constraints": ["Advice only"], "source_hashes": [], "excerpts": ["retry_count = 0"], "verified_progress": [], "failed_attempts": [], "pending_decision": "Whether to keep it", "response_schema": '{"advice":"string"}'}
@@ -1166,7 +1808,7 @@ class Stage7FinishTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "finish.sqlite3"
             con = db.connect(path)
-            self.assertEqual(con.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0], 2)
+            self.assertEqual(con.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0], 3)
             job = db.create_job(con, "novel", "Continue chapter", "fixture", simulated=True)
             con.execute("UPDATE jobs SET state='done',result='Atlas chose the green coat',next_action='Resolve the letter detail' WHERE id=?", (job,))
             db.create_job(con, "novel", "private writing job", "fixture", simulated=True, policy={"sensitivity": "private"})

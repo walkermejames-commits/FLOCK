@@ -44,7 +44,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--data-dir", help="Local application data directory (default: OS application data folder)")
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("doctor", help="Report observed machine/runtime capabilities")
-    sub.add_parser("models", help="List installed models reported by the local Ollama endpoint")
+    sub.add_parser("models", help="List installed local models reported by the selected gateway")
     ask = sub.add_parser("ask", help="Create and run a read-only answer job")
     ask.add_argument("goal")
     ask.add_argument("--project", default="default")
@@ -198,9 +198,9 @@ def _models() -> int:
     try:
         models = list_models()
     except (ModelError, OSError, TimeoutError) as exc:
-        print(f"Ollama model discovery unavailable: {exc}", file=sys.stderr)
+        print(f"Local model discovery unavailable: {exc}", file=sys.stderr)
         return 2
-    print("Route: local Ollama endpoint at 127.0.0.1:11434 (upstream locality unverified)")
+    print("Route: caller-scoped MSI Control Tower bridge at 127.0.0.1:8750 (upstream locality and retention unverified)")
     if not models:
         print("No installed local models reported. Flock will not download or pull models.")
         return 0
@@ -248,12 +248,13 @@ def _doctor() -> int:
             print("NVIDIA GPU: unknown (query unavailable)")
     else:
         print("GPU: unknown (no supported non-elevated query found)")
+    print("Model backend: MSI Control Tower bridge only; raw Ollama generation is disabled for FLOCK jobs")
     print(f"Ollama model directory environment: {os.environ.get('OLLAMA_MODELS', 'unknown')}")
     try:
         models = list_models()
-        print(f"Ollama API: reachable; {len(models)} model(s) reported; locality unverified")
+        print(f"Local model gateway: reachable; {len(models)} installed model(s) reported; upstream locality and retention unverified")
     except (ModelError, OSError, TimeoutError) as exc:
-        print(f"Ollama API: unavailable ({exc})")
+        print(f"Local model gateway: unavailable ({exc})")
     return 0
 
 
@@ -274,7 +275,7 @@ def _job_view(db: sqlite3.Connection, row: sqlite3.Row, include_content: bool = 
 
 def _ask(a: argparse.Namespace, path: Path) -> int:
     if a.sensitive and not (a.simulate and a.ephemeral):
-        print("Blocked: this Ollama route is loopback but its upstream locality is unverified. Sensitive jobs require a verified offline runtime.", file=sys.stderr)
+        print("Blocked: the local model route is loopback, but upstream locality and retention are unverified. Sensitive jobs require a verified offline runtime.", file=sys.stderr)
         return 3
     if a.ephemeral:
         print("EPHEMERAL: Flock keeps content in this process only; no durable transcript or crash recovery. Ollama may keep its own records; locality and retention are unverified.")
@@ -283,7 +284,7 @@ def _ask(a: argparse.Namespace, path: Path) -> int:
                 print("SIMULATED | no model call")
                 print(simulated_answer(a.goal))
             else:
-                print("Ollama loopback selected | upstream locality unverified")
+                print("Local model gateway selected | upstream locality and retention unverified")
                 print(generate(a.goal, a.model))
             return 0
         except (ModelError, ValueError) as exc:
@@ -294,7 +295,7 @@ def _ask(a: argparse.Namespace, path: Path) -> int:
         job = store.create_job(db, a.project, a.goal, a.model, a.simulate)
     finally:
         db.close()
-    print(f"Job {job} created. {'SIMULATED; no model call.' if a.simulate else 'Ollama loopback selected; upstream locality and runtime retention are unverified.'}")
+    print(f"Job {job} created. {'SIMULATED; no model call.' if a.simulate else 'Local model gateway selected; upstream locality and runtime retention are unverified.'}")
     try:
         answer = run_job(path, job)
         if answer is not None:
@@ -370,9 +371,9 @@ def main(argv: list[str] | None = None) -> int:
                 metadata = {
                     "baseline": {"name": args.baseline_model, "digest": installed[args.baseline_model].digest, "size_bytes": installed[args.baseline_model].size},
                     "candidate": {"name": args.candidate_model, "digest": installed[args.candidate_model].digest, "size_bytes": installed[args.candidate_model].size},
-                    "runtime": "Ollama",
+                    "runtime": "Ollama via JamesAI Control Tower",
                     "runtime_build": "unknown",
-                    "route": "127.0.0.1:11434",
+                    "route": "127.0.0.1:8750/api/flock/jobs",
                     "locality": "unverified",
                     "retention": "unverified",
                     "context_tokens": 4096,
@@ -388,7 +389,7 @@ def main(argv: list[str] | None = None) -> int:
                 result = replay.compare(con, f"{args.label} [{args.candidate_model}]", f"{args.baseline_label} [{args.baseline_model}]", local_model(args.baseline_model), local_model(args.candidate_model), counterbalance=True, model_metadata=metadata)
                 result["baseline_model"] = args.baseline_model
                 result["candidate_model"] = args.candidate_model
-                result["route"] = "Ollama loopback; upstream locality and retention unverified"
+                result["route"] = "Caller-scoped MSI Control Tower bridge -> local Ollama; upstream locality and retention unverified"
                 result["inference_calls"] = 4
                 result["call_order"] = "baseline, candidate on case 1; candidate, baseline on case 2"
                 result["automatic_adoption"] = False
@@ -428,7 +429,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             if args.command == "edit-start":
                 run_id, copied, omitted = edit_agent.create_run(path, args.root, args.project, args.goal, args.model, state_dir, args.simulate)
-                print(f"Edit run {run_id} | copied_files={copied} | omitted_files={omitted} | {'SIMULATED' if args.simulate else 'Ollama locality unverified'}")
+                print(f"Edit run {run_id} | copied_files={copied} | omitted_files={omitted} | {'SIMULATED' if args.simulate else 'local model upstream locality unverified'}")
                 result = edit_agent.run_agent(path, run_id, state_dir)
                 print(json.dumps(result, ensure_ascii=False, indent=2))
                 return 0 if result.get("state") == "done" else 2

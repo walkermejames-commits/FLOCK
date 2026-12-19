@@ -88,11 +88,34 @@ dd { margin: 0; overflow-wrap: anywhere; }
 .finish-card p { margin: .4rem 0; }
 .connection-card h3 { margin-top: 0; }
 .connection-card a { display: inline-flex; min-height: 44px; align-items: center; color: var(--brass); }
+.route-workbench { display: grid; gap: .8rem; max-width: 54rem; margin-top: 2rem; padding: 1rem 0; border-top: 1px solid var(--line); }
+.route-workbench label { display: grid; gap: .35rem; color: var(--text); }
+.route-workbench input, .route-workbench select, .route-workbench textarea { width: 100%; min-height: 44px; border: 1px solid var(--line); border-radius: .6rem; background: var(--ink); color: var(--text); padding: .7rem; font: inherit; }
+.route-workbench textarea { min-height: 6rem; resize: vertical; }
+.route-workbench textarea[readonly] { min-height: 12rem; font-family: ui-monospace, Consolas, monospace; }
+.route-workbench .route-private { display: flex; align-items: center; gap: .6rem; }
+.route-workbench .route-private input { width: 1.25rem; min-width: 1.25rem; min-height: 1.25rem; }
+.route-workbench [hidden] { display: none; }
 .handover-form { display: grid; gap: .8rem; max-width: 54rem; border-top: 1px solid var(--line); margin-top: 2rem; padding-top: 1.5rem; }
 .handover-form label { display: grid; gap: .35rem; color: var(--text); }
 .handover-form textarea, .handover-form select { width: 100%; min-height: 44px; border: 1px solid var(--line); border-radius: .6rem; background: var(--ink); color: var(--text); padding: .7rem; font: inherit; }
 .handover-form textarea { min-height: 5rem; resize: vertical; }
 .handover-form textarea[readonly] { min-height: 16rem; }
+.persona-workbench { display: grid; gap: 1.2rem; max-width: 60rem; }
+.persona-workbench > section, .persona-sequence, .persona-rubric { border: 1px solid var(--line); border-radius: 1rem; background: var(--surface); padding: 1rem; }
+.persona-workbench > section { display: grid; gap: .75rem; }
+.persona-workbench h3, .persona-rubric h3 { margin: 0; }
+.persona-workbench label { display: grid; gap: .35rem; }
+.persona-workbench input, .persona-workbench textarea { width: 100%; min-height: 44px; border: 1px solid var(--line); border-radius: .6rem; background: var(--ink); color: var(--text); padding: .7rem; font: inherit; }
+.persona-workbench textarea { min-height: 7rem; resize: vertical; }
+.persona-workbench textarea[readonly] { min-height: 18rem; font: .9rem/1.45 ui-monospace, Consolas, monospace; }
+.persona-workbench .persona-check { display: flex; align-items: flex-start; gap: .65rem; }
+.persona-workbench .persona-check input { width: 1.2rem; min-width: 1.2rem; min-height: 1.2rem; }
+.persona-sequence { max-width: 60rem; margin: 1rem 0; }
+.persona-sequence p { margin-bottom: 0; }
+.persona-rubric { max-width: 60rem; margin-top: 1rem; }
+.persona-rubric ol { margin-bottom: 0; }
+.persona-workbench [hidden] { display: none; }
 .imported-reply { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--surface); border: 1px solid var(--line); border-radius: .6rem; padding: 1rem; max-height: 24rem; overflow: auto; }
 footer { max-width: 76rem; margin: 2rem auto 0; padding: 1rem clamp(1rem, 3vw, 2.5rem) 2rem; display: flex; justify-content: space-between; gap: 1rem; border-top: 1px solid var(--line); color: var(--muted); font-size: .8rem; }
 @media (max-width: 680px) {

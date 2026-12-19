@@ -56,6 +56,7 @@
         <button data-view="machines">Machines</button>
         <button data-view="changes">Changes</button>
         <button data-view="privacy">Privacy</button>
+<button data-view="personas">Personas</button>
         <button data-view="connections">Connections</button>
       </nav>
 
@@ -92,6 +93,29 @@
           </section>
         </div>
         <p id="waiting-reason" class="waiting-reason" hidden></p>
+<section class="route-workbench" aria-labelledby="route-workbench-title">
+  <div class="section-heading"><div><p class="small-note">Choose before each run</p><h2 id="route-workbench-title">Start work</h2></div></div>
+  <label>Route<select id="route-provider"><option value="local">Local · this computer (MSI)</option><option value="openai_api">OpenAI API · api.openai.com · metered API billing</option></select></label>
+  <p id="route-destination" class="small-note">This computer (MSI) · Tower admission bridge · locality unverified</p>
+  <div id="local-route-controls">
+    <label>Installed model<select id="local-model"><option value="">Refresh the local model list first</option></select></label>
+    <button id="refresh-models" class="quiet-button" type="button">Refresh installed local models</button>
+    <p id="local-route-status" role="status" aria-live="polite">No model inventory request has been made.</p>
+  </div>
+  <label>Project<input id="route-project" type="text" maxlength="120" value="default"></label>
+  <label>Objective<textarea id="route-objective" maxlength="10000" required></textarea></label>
+  <label class="route-private"><input id="route-sensitive" type="checkbox"> This includes private or sensitive work (blocked until a verified private route is available)</label>
+  <button id="start-local-task" class="primary" type="button">Start local job</button>
+  <div id="openai-route-controls" hidden>
+    <label>Exact configured OpenAI API model<input id="openai-model" type="text" maxlength="100" autocomplete="off" placeholder="Enter a model name you have configured"></label>
+    <label>Approved context to include<textarea id="openai-context" maxlength="20000" placeholder="Optional. Included exactly as entered; no project memory is added automatically."></textarea></label>
+    <button id="preview-openai" class="primary" type="button">Preview exact API request</button>
+    <label>Exact request payload<textarea id="openai-payload" readonly rows="9"></textarea></label>
+    <p id="openai-route-status" role="status" aria-live="polite">No API request has been made. API billing is separate from a ChatGPT subscription.</p>
+    <div class="actions"><button id="approve-openai" type="button" disabled>Approve this exact request</button><button id="send-openai" type="button" disabled>Send — locked</button><button id="cancel-openai" type="button" disabled>Cancel approval</button></div>
+    <p class="small-note">OpenAI API dispatch is locked until a verified hard zero-spend arrangement exists. This desk does not collect or store an API key. No automatic failover or retry.</p>
+  </div>
+</section>
       </section>
 
       <section id="view-jobs" class="view" hidden aria-labelledby="jobs-title">
@@ -123,11 +147,38 @@
         <ul id="privacy-checks" class="check-list"></ul>
         <p id="privacy-risks" class="small-note"></p>
       </section>
+<section id="view-personas" class="view" hidden aria-labelledby="personas-title">
+<div class="section-heading"><div><p class="small-note">Portable context · preview first</p><h2 id="personas-title">Personas</h2></div></div>
+<p>Persona packs preserve reviewed style and curated context across model choices. They do not restore identity, subscriptions, complete memory, tools, or authority. Everything here is inactive and preview-only; no profile is attached to a job.</p>
+<div class="persona-sequence"><strong>Room M dry-run sequence</strong><p>Brief → Consensus verdict → proposed build → Customer test → Traffic draft</p><p>Each step is started by a person. No automatic spawning or memory merging.</p></div>
+<h3>Six Room M seats</h3><div id="persona-seats" class="connection-grid"></div>
+<div class="persona-workbench">
+<section><h3>Start with the synthetic Consensus example</h3><p>Fixture only; it is not a real Room M decision or supplied personal profile.</p><button id="persona-demo" class="quiet-button" type="button">Load synthetic Consensus pack</button></section>
+<section><h3>Import a reviewed pack</h3><p>Paste strict version 1 JSON containing only owner-authored or owner-reviewed curated text. Raw chat dumps are not accepted as a workflow. Review what will be used before proceeding.</p>
+<label>Persona JSON<textarea id="persona-import-json" maxlength="24000" spellcheck="false" placeholder='{"version":1,"name":"…"}'></textarea></label>
+<label class="persona-check"><input id="persona-owner-reviewed" type="checkbox"> I authored or reviewed this curated pack for this exact scope.</label><button id="persona-import" class="quiet-button" type="button">Validate and hold in this session</button></section>
+<section><h3>Saved local profiles</h3><div id="persona-saved" class="list-region"></div></section>
+<section><h3>Preview exact context</h3>
+<label>Display-only model label<input id="persona-model-label" maxlength="200" placeholder="Optional label; not a model selection"></label>
+<label>Task for this preview only<textarea id="persona-task" maxlength="4000" placeholder="Leave blank for a reusable persona prompt"></textarea></label>
+<label class="persona-check"><input id="persona-include-private" type="checkbox"> Include this profile’s private notes in this preview</label>
+<button id="persona-preview" class="primary" type="button">Preview exact context</button>
+<p id="persona-status" role="status" aria-live="polite">No profile loaded. Nothing has been saved, activated, or sent.</p>
+<label>Exact prompt<textarea id="persona-prompt" readonly rows="16"></textarea></label>
+<p id="persona-receipt" class="small-note">External requests: 0 · No job attached · Session-only unless you explicitly save.</p>
+<div class="actions"><button id="persona-save" type="button" disabled>Save reviewed profile locally</button><button id="persona-export-txt" type="button" disabled>Export prompt text</button><button id="persona-export-model" type="button" disabled>Export Ollama Modelfile</button><button id="persona-clear" class="quiet-button" type="button">Clear session preview</button></div>
+<label id="persona-model-wrap" hidden>Exact Modelfile base model<input id="persona-model" maxlength="200" placeholder="Type the exact installed model name"></label>
+</section>
+</div>
+<div class="persona-rubric"><h3>Five-question manual matching rubric</h3><ol><li>Does the voice match?</li><li>Does it handle ordinary knowledge appropriately?</li><li>Does it surface contradictions?</li><li>Does it respect hard limits and avoid inventing memories?</li><li>Does it perform the known task?</li></ol></div>
+<p class="small-note">A model label is display-only. Modelfile export requires an exact model name typed by you; it does not check a runtime or claim quality. Export does not run a model. No profiles are selected silently.</p>
+</section>
 <section id="view-connections" class="view" hidden aria-labelledby="connections-title">
   <div class="section-heading"><div><p class="small-note">Disconnected by default · $0 automated provider spend</p><h2 id="connections-title">Connections</h2></div></div>
   <p>“I already use this” opens a provider only after you choose and approve a sanitised task. Flock never asks for chat passwords, cookies, or copied OAuth tokens. Clipboard sync may expose anything you copy. Private Studio blocks every cloud path.</p>
   <div class="connection-grid">
     <article class="connection-card"><h3>Local</h3><p><strong>Permission needed</strong> · This computer · Ollama locality is unverified</p><p>Select an installed model after checking the local runtime. No model pulls.</p></article>
+    <article class="connection-card"><h3>OpenAI API</h3><p><strong>Preview only</strong> · api.openai.com · metered API billing</p><p>Responses API payload and model are shown before approval. Sending is locked until hard zero-spend can be verified. ChatGPT subscription access is separate.</p></article>
     <article class="connection-card"><h3>ChatGPT</h3><p><strong>Manual only</strong> · Open ChatGPT and copy a reviewed task</p><p>Plan usage and account eligibility are not verified here. Sign-in alone would not permit inference.</p><a href="https://chatgpt.com/" target="_blank" rel="noreferrer">Open ChatGPT</a></article>
     <article class="connection-card"><h3>Grok</h3><p><strong>Manual only</strong> · Open Grok and copy a reviewed task</p><p>xAI developer API is metered. A Grok or X subscription does not prove API credits.</p><a href="https://grok.com/" target="_blank" rel="noreferrer">Open Grok</a></article>
     <article class="connection-card"><h3>Gemini</h3><p><strong>Manual only</strong> · Open Gemini and copy a reviewed task</p><p>Google sign-in or a consumer plan does not prove free API eligibility.</p><a href="https://gemini.google.com/" target="_blank" rel="noreferrer">Open Gemini</a></article>

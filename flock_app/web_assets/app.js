@@ -32,6 +32,8 @@
   function showLogin() {
     clearInterval(pollTimer);
     csrf = "";
+personaLoaded = false;
+clearPersonaPreview();
     app.hidden = true;
     login.hidden = false;
   }
@@ -80,7 +82,7 @@
     }
     text(title, job.state === "running" ? "Working on this now." : job.state === "done" ? "This job is complete." : "Ready to continue.");
     text(goal, job.goal); text(document.querySelector("#task-project"), job.project); text(document.querySelector("#task-state"), job.state);
-    text(document.querySelector("#task-route"), `${job.model} · ${job.route}`);
+    text(document.querySelector("#task-route"), `${job.model} · ${job.provider || job.route}`);
     text(document.querySelector("#last-result"), job.result || "No completed result has been recorded.");
     text(next, job.next_action || (job.state === "done" ? "Choose another saved job." : "Resume when you are ready."));
     resume.disabled = ["running", "verifying", "done", "cancelled"].includes(job.state);
@@ -164,6 +166,7 @@
       if (activeView === "machines") await refreshMachines();
       if (activeView === "changes") await refreshChanges();
       if (activeView === "privacy") await refreshPrivacy();
+      if (activeView === "personas") { await refreshPersonaSeats(); await refreshSavedPersonas(); }
     } catch (error) { notify(error.message); }
   }
 
@@ -192,6 +195,192 @@
     refreshView();
   }
 
+  let personaReceipt = null;
+  let personaLoaded = false;
+  function clearPersonaPreview(message = "Preview cleared from this page. Nothing is active or sent.") {
+    personaReceipt = null;
+    const prompt = document.querySelector("#persona-prompt");
+    if (!prompt) return;
+    prompt.value = "";
+    for (const id of ["persona-save", "persona-export-txt", "persona-export-model"]) document.querySelector(`#${id}`).disabled = true;
+    const status = document.querySelector("#persona-status"); if (status) text(status, message);
+    const receipt = document.querySelector("#persona-receipt"); if (receipt) text(receipt, "External requests: 0 · No job attached · Session-only unless you explicitly save.");
+  }
+  async function refreshPersonaSeats() {
+    const data = await request("/api/personas/seats"); const target = document.querySelector("#persona-seats"); target.replaceChildren();
+    for (const seat of data.seats) target.append(makeRow(seat.name, `${seat.role} · ${seat.state}`, null));
+  }
+  async function refreshSavedPersonas() {
+    const data = await request("/api/personas/saved"); const target = document.querySelector("#persona-saved"); target.replaceChildren();
+    if (!data.profiles.length) { target.append(makeRow("No saved profiles", "Profiles remain in RAM for this session unless you explicitly save one.")); return; }
+    for (const profile of data.profiles) {
+      const row = document.createElement("article"); row.className = "list-row";
+      const copy = document.createElement("div"); const heading = document.createElement("h3"); const body = document.createElement("p");
+      text(heading, profile.name); text(body, profile.scope); copy.append(heading, body);
+      const actions = document.createElement("div"); actions.className = "actions";
+      const load = document.createElement("button"); load.type = "button"; load.className = "quiet-button"; text(load, "Load preview");
+      load.addEventListener("click", async () => { try { const loaded = await request("/api/personas/load", { method: "POST", body: JSON.stringify({ profile_id: profile.id }) }); renderPersonaProfile(loaded.profile); } catch (error) { notify(error.message); } });
+      const remove = document.createElement("button"); remove.type = "button"; remove.className = "quiet-button"; text(remove, "Remove");
+      remove.addEventListener("click", async () => { if (!window.confirm(`Remove saved profile “${profile.name}” from this local desk?`)) return; try { await request("/api/personas/remove", { method: "POST", body: JSON.stringify({ profile_id: profile.id, confirm_remove: true }) }); await refreshSavedPersonas(); } catch (error) { notify(error.message); } });
+      actions.append(load, remove); row.append(copy, actions); target.append(row);
+    }
+  }
+  function renderPersonaProfile(profile) {
+    document.querySelector("#persona-import-json").value = JSON.stringify(profile, null, 2);
+    document.querySelector("#persona-owner-reviewed").checked = profile.source !== "synthetic_demo";
+    clearPersonaPreview("Profile held in this session only. Preview it before saving or exporting.");
+    personaLoaded = true;
+    notify(`Loaded ${profile.name} into session-only preview state; no model or job was started.`);
+  }
+  async function downloadPersona(format) {
+    if (!personaReceipt) return;
+    const model = format === "modelfile" ? document.querySelector("#persona-model").value.trim() : "display-only";
+    try {
+      const response = await fetch("/api/personas/export", { method: "POST", headers: { "Content-Type": "application/json", "X-Flock-CSRF": csrf }, credentials: "same-origin", cache: "no-store", redirect: "error",
+        body: JSON.stringify({ profile_digest: personaReceipt.profile_digest, preview_digest: personaReceipt.digest, format: format === "txt" ? "txt" : "modelfile", model }) });
+      if (!response.ok) { const result = await response.json().catch(() => ({})); throw new Error(result.error || `Export failed (${response.status})`); }
+      const blob = await response.blob(); const url = URL.createObjectURL(blob); const link = document.createElement("a");
+      link.href = url; link.download = format === "txt" ? "flock-persona-prompt.txt" : "Modelfile"; link.click(); URL.revokeObjectURL(url);
+      text(document.querySelector("#persona-status"), `Explicit ${format === "txt" ? "text" : "Modelfile"} export prepared from this exact preview. It was not run or sent.`);
+    } catch (error) { text(document.querySelector("#persona-status"), `Export blocked: ${error.message}`); }
+  }
+  document.querySelector("#persona-demo").addEventListener("click", async () => {
+    try { const data = await request("/api/personas/demo", { method: "POST", body: "{}" }); renderPersonaProfile(data.profile); }
+    catch (error) { notify(error.message); }
+  });
+  document.querySelector("#persona-import").addEventListener("click", async () => {
+    try {
+      const profile = JSON.parse(document.querySelector("#persona-import-json").value);
+      const data = await request("/api/personas/import", { method: "POST", body: JSON.stringify({ profile, owner_reviewed: document.querySelector("#persona-owner-reviewed").checked }) });
+      renderPersonaProfile(data.profile);
+    } catch (error) { text(document.querySelector("#persona-status"), `Import blocked: ${error.message}`); }
+  });
+  document.querySelector("#persona-preview").addEventListener("click", async () => {
+    if (!personaLoaded) { text(document.querySelector("#persona-status"), "Validate/import the exact pack first. Editing its JSON clears the loaded profile."); return; }
+    clearPersonaPreview("Generating exact local preview; no model call.");
+    try {
+      const result = await request("/api/personas/preview", { method: "POST", body: JSON.stringify({ task: document.querySelector("#persona-task").value, include_private: document.querySelector("#persona-include-private").checked, model_label: document.querySelector("#persona-model-label").value }) });
+      personaReceipt = { digest: result.digest, profile_digest: result.profile_digest };
+      document.querySelector("#persona-prompt").value = result.prompt;
+      text(document.querySelector("#persona-status"), `Exact preview ready for ${result.receipt.scope.kind} / ${result.receipt.scope.id}${result.receipt.seat ? ` · ${result.receipt.seat}` : ""}. This remains inactive.`);
+      text(document.querySelector("#persona-receipt"), `Prompt ${result.receipt.prompt_bytes} bytes · model label is display-only · external requests ${result.receipt.external_requests} · no job attached · persisted ${result.receipt.persisted}`);
+      for (const id of ["persona-save", "persona-export-txt", "persona-export-model"]) document.querySelector(`#${id}`).disabled = false;
+    } catch (error) { text(document.querySelector("#persona-status"), `Preview blocked: ${error.message}`); }
+  });
+  document.querySelector("#persona-save").addEventListener("click", async () => {
+    if (!personaReceipt || !window.confirm("Save this reviewed profile to the local FLOCK data folder? The profile will remain inactive.")) return;
+    try {
+      const result = await request("/api/personas/save", { method: "POST", body: JSON.stringify({ profile_digest: personaReceipt.profile_digest, confirm_review: true }) });
+      text(document.querySelector("#persona-status"), `Saved ${result.saved.name} locally. It remains inactive and is removable.`); await refreshSavedPersonas();
+    } catch (error) { text(document.querySelector("#persona-status"), `Save blocked: ${error.message}`); }
+  });
+  document.querySelector("#persona-export-txt").addEventListener("click", () => downloadPersona("txt"));
+  document.querySelector("#persona-export-model").addEventListener("click", () => { document.querySelector("#persona-model-wrap").hidden = false; const model = document.querySelector("#persona-model"); if (model.value.trim()) downloadPersona("modelfile"); else { model.focus(); text(document.querySelector("#persona-status"), "Type the exact Modelfile base model; nothing was inferred or sent."); } });
+  document.querySelector("#persona-clear").addEventListener("click", async () => {
+    try { await request("/api/personas/clear", { method: "POST", body: "{}" }); } catch (_error) {}
+    personaLoaded = false;
+    document.querySelector("#persona-import-json").value = ""; document.querySelector("#persona-task").value = ""; document.querySelector("#persona-include-private").checked = false;
+    clearPersonaPreview();
+  });
+  for (const selector of ["#persona-import-json", "#persona-owner-reviewed"]) document.querySelector(selector).addEventListener("input", () => {
+    personaLoaded = false;
+    clearPersonaPreview("Pack input changed. Validate/import and preview again before export or save.");
+  });
+  document.querySelector("#persona-owner-reviewed").addEventListener("change", () => {
+    personaLoaded = false;
+    clearPersonaPreview("Review confirmation changed. Validate/import the pack again.");
+  });
+  for (const selector of ["#persona-task", "#persona-include-private", "#persona-model-label"]) document.querySelector(selector).addEventListener("input", () => clearPersonaPreview("Inputs changed. Preview again before saving or exporting."));
+
+  let openaiPreview = null;
+  let openaiApproval = null;
+  let localRouteSummary = "This computer (MSI) · Tower admission bridge · locality unverified";
+  function openaiRouteBody() {
+    const context = document.querySelector("#openai-context").value;
+    return { model: document.querySelector("#openai-model").value, objective: document.querySelector("#route-objective").value,
+      approved_context: context === "" ? [] : [context], private: document.querySelector("#route-sensitive").checked };
+  }
+  function clearOpenAIRoute() {
+    const old = openaiApproval; openaiApproval = null; openaiPreview = null;
+    if (old) request("/api/openai/cancel", { method: "POST", body: JSON.stringify({ approval_id: old }) }).catch(() => {});
+    document.querySelector("#openai-payload").value = "";
+    document.querySelector("#approve-openai").disabled = true;
+    document.querySelector("#send-openai").disabled = true;
+    document.querySelector("#cancel-openai").disabled = true;
+    text(document.querySelector("#openai-route-status"), "Request changed or cleared. Preview again to bind new consent; nothing has been sent.");
+  }
+  document.querySelector("#route-provider").addEventListener("change", event => {
+    const local = event.target.value === "local";
+    document.querySelector("#local-route-controls").hidden = !local;
+    document.querySelector("#start-local-task").hidden = !local;
+    document.querySelector("#openai-route-controls").hidden = local;
+    text(document.querySelector("#route-destination"), local
+      ? localRouteSummary
+      : "OpenAI API · api.openai.com/v1/responses · metered API billing; ChatGPT plan usage is separate");
+    clearOpenAIRoute();
+  });
+  document.querySelector("#refresh-models").addEventListener("click", async () => {
+    const status = document.querySelector("#local-route-status");
+    try {
+      const data = await request("/api/model-routes");
+      const select = document.querySelector("#local-model"); select.replaceChildren();
+      if (!data.available || !data.models.length) {
+        select.add(new Option("No local models reported", ""));
+        text(status, data.reason || "The local model route reported no installed models; no model was pulled."); return;
+      }
+      select.add(new Option("Choose exact installed model", ""));
+      for (const model of data.models) select.add(new Option(model.name, model.name));
+      const localityLabel = data.default.locality === "simulated_fixture" ? "SIMULATED fixture; no live model or GPU" : "locality unverified";
+      localRouteSummary = `${data.default.host} · ${data.default.provider} · ${localityLabel}`;
+      text(document.querySelector("#route-destination"), localRouteSummary);
+      text(status, `${data.default.host} · ${data.default.provider} · ${data.models.length} installed model(s); ${localityLabel}.`);
+    } catch (error) { text(status, `Local model list unavailable: ${error.message}`); }
+  });
+  document.querySelector("#start-local-task").addEventListener("click", async () => {
+    const model = document.querySelector("#local-model").value;
+    const goal = document.querySelector("#route-objective").value;
+    const project = document.querySelector("#route-project").value;
+    try {
+      const sensitivity = document.querySelector("#route-sensitive").checked ? "sensitive" : "ordinary";
+      const result = await request("/api/tasks", { method: "POST", body: JSON.stringify({ provider: "local", host_id: "msi", model, project, goal, sensitivity }) });
+      notify(`Job ${result.job} started on ${result.host} · ${result.provider} · ${result.model}.`);
+      await refreshJobs();
+    } catch (error) { notify(`Local job was not started: ${error.message}`); }
+  });
+  document.querySelector("#preview-openai").addEventListener("click", async () => {
+    clearOpenAIRoute();
+    try {
+      const body = openaiRouteBody();
+      const result = await request("/api/openai/preview", { method: "POST", body: JSON.stringify(body) });
+      openaiPreview = { ...body, digest: result.digest };
+      document.querySelector("#openai-payload").value = JSON.stringify(result.payload, null, 2);
+      text(document.querySelector("#openai-route-status"), `Preview for ${result.provider} at ${result.host} · model ${result.model} · payload ${result.payload_bytes} bytes · external requests 0 · estimated cost unknown. Nothing was sent.`);
+      document.querySelector("#approve-openai").disabled = false;
+    } catch (error) { text(document.querySelector("#openai-route-status"), `Preview blocked: ${error.message}`); }
+  });
+  document.querySelector("#approve-openai").addEventListener("click", async () => {
+    if (!openaiPreview) return;
+    try {
+      const result = await request("/api/openai/approve", { method: "POST", body: JSON.stringify({ ...openaiPreview, digest: openaiPreview.digest }) });
+      openaiApproval = result.approval_id;
+      text(document.querySelector("#openai-route-status"), `Approval bound to ${result.provider} · ${result.host} · ${result.model} and this exact payload until ${new Date(result.expires_at * 1000).toLocaleTimeString()}. External requests 0 · estimated cost unknown. Sending remains locked.`);
+      document.querySelector("#approve-openai").disabled = true;
+      document.querySelector("#send-openai").disabled = true;
+      document.querySelector("#cancel-openai").disabled = false;
+    } catch (error) { text(document.querySelector("#openai-route-status"), `Approval refused: ${error.message}`); }
+  });
+  document.querySelector("#send-openai").addEventListener("click", async () => {
+    if (!openaiApproval || !openaiPreview) return;
+    try {
+      await request("/api/openai/send", { method: "POST", body: JSON.stringify({ ...openaiPreview, approval_id: openaiApproval }) });
+    } catch (error) { text(document.querySelector("#openai-route-status"), `OpenAI API send blocked: ${error.message}. No request was sent.`); }
+  });
+  document.querySelector("#cancel-openai").addEventListener("click", () => {
+    clearOpenAIRoute(); text(document.querySelector("#openai-route-status"), "Approval cancelled. No API request was sent.");
+  });
+  for (const selector of ["#openai-model", "#route-objective", "#openai-context", "#route-sensitive"]) {
+    document.querySelector(selector).addEventListener("input", clearOpenAIRoute);
+  }
   let handoverPreview = null;
   let handoverApproval = null;
   let handoverHomepage = "";

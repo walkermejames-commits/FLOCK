@@ -8,8 +8,8 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 
-from . import db as store
-from .runner import Cancelled, ModelError, RateLimited, generate, simulated_answer
+from . import admission, db as store
+from .runner import Cancelled, ModelError, RateLimited, generate, list_models, simulated_answer
 
 LEASE_SECONDS = 185
 
@@ -27,7 +27,13 @@ def _cancelled(path: Path | str, job_id: int) -> bool:
         con.close()
 
 
-def run_job(path: Path | str, job_id: int, clock: Callable[[], float] = time.time) -> str | None:
+def tower_admission() -> admission.TowerAdmissionAdapter:
+    # Resolve module globals at call time so deterministic unit patches remain
+    # injectable without adding an environment-selectable production backend.
+    return admission.TowerAdmissionAdapter(lambda: list_models(), lambda *args, **kwargs: generate(*args, **kwargs))
+
+
+def run_job(path: Path | str, job_id: int, clock: Callable[[], float] = time.time, *, model_adapter: admission.LocalModelAdmission | None = None) -> str | None:
     db = store.connect(path)
     fence = uuid.uuid4().hex
     now = clock()
@@ -52,6 +58,7 @@ def run_job(path: Path | str, job_id: int, clock: Callable[[], float] = time.tim
             db.execute("UPDATE jobs SET state='running',revision=revision+1,reason=NULL,next_action=NULL,retry_after=NULL WHERE id=? AND revision=?", (job_id, old_revision))
             db.execute("UPDATE steps SET status='running',lease_until=?,attempts=attempts+1,fence=? WHERE job=? AND ordinal=0", (now + LEASE_SECONDS, fence, job_id))
             route = job["route"]
+            adapter_key = job["adapter_key"]
             summary = "Deterministic fixture started; no model call" if route == "simulated" else "Model request started; local runtime upstream is unverified"
             store.event(db, job_id, "running", summary)
             running_revision = old_revision + 1
@@ -63,7 +70,14 @@ def run_job(path: Path | str, job_id: int, clock: Callable[[], float] = time.tim
         return _cancelled(path, job_id)
 
     try:
-        answer = simulated_answer(goal) if route == "simulated" else generate(goal, model, is_cancelled)
+        if route == "simulated":
+            answer = simulated_answer(goal)
+        else:
+            adapter = model_adapter or tower_admission()
+            admission.validate_adapter(adapter)
+            if adapter.adapter_key != adapter_key:
+                raise ModelError(f"This job is bound to adapter {adapter_key!r}; selected adapter {adapter.adapter_key!r} is not allowed. No route switch was attempted.")
+            answer = adapter.generate(goal, model, is_cancelled, idempotency_key=f"flock-job-{job_id}")
     except Cancelled:
         _finish_cancel(path, job_id, fence)
         raise

@@ -101,6 +101,10 @@ Implement a handover packet containing objective, constraints, source hashes, mi
 
 Implement the Stage 6 contract through a single Connections screen. Ship it disconnected, fully functional offline. Give ChatGPT, Grok, Gemini and Local their own cards. Start with “I already use this” and “I have an API key”. Hide custom URLs and raw configuration under Advanced. Each card must explain available routes, account or workspace alias, which limits apply, data destination, last verification, and the next action in plain English. Never ask for a chat password, browser cookies or copied OAuth tokens.
 
+### Group chat and named model routes — product direction
+
+Make group chat the preferred Desk interaction while retaining a clear single-AI mode. A group can contain many explicitly named local models hosted on separately trusted machines and multiple optional cloud providers. Each reply is labeled with its model and machine or provider. Select recipients by explicit mention or a user-confirmed roster; never fan a request out to every cloud participant. Keep each participant's context, permissions and consent separate. Do not silently share context, automatically fall back to another participant, or shard one model across machines. Local workers are independent named routes and jobs; trust and availability are assessed per host. Cloud recipients require their own preview and consent under Stage 6, and remain unavailable whenever spend or payload eligibility is unknown.
+
 Keep identity, inference permission, spend eligibility and per-job consent independent. A signed-in identity alone does not authorise generation. States include disconnected, signed in, permission needed, price unknown, available under plan, free tier verified, quota paused, manual only and revoked. Distinguish missing quota data from unlimited use. If prices, overages or credit drawdown cannot be ruled out, show Manual only. Do not use a spending alert as a cap. Do not offer a switch to paid usage in this release.
 
 ### Provider paths to implement

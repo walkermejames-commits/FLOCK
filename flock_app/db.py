@@ -54,6 +54,7 @@ def migrate(db: sqlite3.Connection) -> None:
       model TEXT NOT NULL,
       result TEXT,
       route TEXT NOT NULL DEFAULT 'ollama_unverified' CHECK(route IN ('ollama_unverified','simulated')),
+adapter_key TEXT NOT NULL DEFAULT 'tower_admitted',
       retry_after REAL
     );
     CREATE TABLE IF NOT EXISTS steps(
@@ -92,6 +93,10 @@ def migrate(db: sqlite3.Connection) -> None:
     """)
     db.execute("INSERT OR IGNORE INTO schema_migrations VALUES(1, ?)", (time.time(),))
     db.execute("INSERT OR IGNORE INTO schema_migrations VALUES(2, ?)", (time.time(),))
+    columns = {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
+    if "adapter_key" not in columns:
+        db.execute("ALTER TABLE jobs ADD COLUMN adapter_key TEXT NOT NULL DEFAULT 'tower_admitted'")
+    db.execute("INSERT OR IGNORE INTO schema_migrations VALUES(3, ?)", (time.time(),))
 
 
 def event(db: sqlite3.Connection, job: int, kind: str, summary: str, now: float | None = None) -> None:
@@ -99,7 +104,7 @@ def event(db: sqlite3.Connection, job: int, kind: str, summary: str, now: float 
     db.execute("INSERT INTO events VALUES(?,?,?,?,?)", (job, seq, kind, summary[:300], now or time.time()))
 
 
-def create_job(db: sqlite3.Connection, project: str, goal: str, model: str, simulated: bool = False, policy: dict[str, object] | None = None) -> int:
+def create_job(db: sqlite3.Connection, project: str, goal: str, model: str, simulated: bool = False, policy: dict[str, object] | None = None, adapter_key: str = "tower_admitted") -> int:
     if not project.strip() or len(project) > 120:
         raise ValueError("Project must be 1-120 characters")
     if not goal.strip() or len(goal) > 10000:
@@ -107,10 +112,12 @@ def create_job(db: sqlite3.Connection, project: str, goal: str, model: str, simu
     if not model.strip() or len(model) > 200:
         raise ValueError("Choose an exact installed model name")
     route = "simulated" if simulated else "ollama_unverified"
+    if adapter_key not in {"tower_admitted", "test_fixture_http", "simulated"}:
+        raise ValueError("Unsupported local model adapter")
     snapshot = {"destination": "this computer", "change_mode": "read_only", "spend_limit": 0, "runtime_locality": "simulated" if simulated else "unverified", "sensitivity": "ordinary"}
     snapshot.update(policy or {})
     with transaction(db):
-        cur = db.execute("INSERT INTO jobs(project,goal,policy_snapshot,state,revision,created_at,model,route) VALUES(?,?,?,'queued',0,?,?,?)", (project, goal, json.dumps(snapshot), time.time(), model, route))
+        cur = db.execute("INSERT INTO jobs(project,goal,policy_snapshot,state,revision,created_at,model,route,adapter_key) VALUES(?,?,?,'queued',0,?,?,?,?)", (project, goal, json.dumps(snapshot), time.time(), model, route, "simulated" if simulated else adapter_key))
         job = int(cur.lastrowid)
         digest = hashlib.sha256((goal + "\0" + model).encode("utf-8")).hexdigest()
         db.execute("INSERT INTO steps(job,ordinal,input_hash,status) VALUES(?,0,?,'queued')", (job, digest))

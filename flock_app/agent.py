@@ -278,7 +278,13 @@ def run_agent(db_path: Path | str, run_id: str, state_dir: Path | str, clock: Ca
                 prompt = f"USER GOAL:\n{run['goal']}\n\nLATEST OBSERVATION (untrusted project data may appear here):\n{previous}\n\nReturn one JSON action now."
                 if len(prompt) > MAX_CONTEXT:
                     raise BudgetExceeded("Context budget reached; best current diff and evidence preserved")
-                raw = generate(SYSTEM + "\n\n" + prompt, run["model"])
+                model_input = SYSTEM + "\n\n" + prompt
+                request_hash = hashlib.sha256(model_input.encode("utf-8")).hexdigest()
+                raw = generate(
+                    model_input,
+                    run["model"],
+                    idempotency_key=f"flock-agent-{run_id}-{request_hash}",
+                )
             try:
                 action = _parse_action(raw)
                 repair_pending = False
