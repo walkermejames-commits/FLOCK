@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import http.client
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import unittest
 from contextlib import closing, redirect_stdout
@@ -20,6 +21,7 @@ from unittest.mock import patch
 
 from fixtures.timeout_bug import effective_timeout as buggy_timeout
 from fixtures.timeout_fixed import effective_timeout as fixed_timeout
+from fixtures import offline_kit
 from flock_app import agent as edit_agent
 from flock_app import db
 from flock_app import editing
@@ -677,6 +679,7 @@ class Stage4Tests(unittest.TestCase):
                     llama_cpp.launch_cpu_server(binary, model, required_isa="avx2", threads=2, context=2048)
                 process.assert_not_called()
 
+
     def test_streaming_chat_measures_ttft_and_rejects_incomplete_completion(self) -> None:
         class Response:
             status = 200
@@ -709,6 +712,180 @@ class Stage4Tests(unittest.TestCase):
         with patch("flock_app.llama_cpp.http.client.HTTPConnection", return_value=Connection(Response(chunks[:2]))):
             with self.assertRaisesRegex(llama_cpp.RuntimeError, "incomplete"):
                 llama_cpp.chat(8080, "tiny", "Say hello")
+
+
+class OfflineKitTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.preflight_counter = 0
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def _minimal_source(self) -> Path:
+        source = self.root / "source"
+        source.mkdir()
+        for name in offline_kit.ROOT_FILES:
+            (source / name).write_text(f"synthetic {name}\n", encoding="utf-8")
+        app = source / "flock_app"
+        app.mkdir()
+        for name in ("__init__.py", "__main__.py", "cli.py"):
+            if name == "__main__.py":
+                text = "import sys\nprint('usage: fixture cli')\nraise SystemExit(19 if '--fail-help' in sys.argv else 0)\n"
+            else:
+                text = f"# synthetic {name}\n"
+            (app / name).write_text(text, encoding="utf-8")
+        (source / "Start-Flock.ps1").write_text("# Python 3.11+\n& py -3 -m flock_app desk --port $Port\n", encoding="utf-8")
+        return source
+
+    def _bundle_and_extract(self, source: Path | None = None) -> tuple[Path, Path]:
+        source = source or self._minimal_source()
+        self.preflight_counter += 1
+        bundle = self.root / f"preflight-{self.preflight_counter}.zip"
+        extracted = self.root / f"extracted-{self.preflight_counter}"
+        offline_kit.build_bundle(source, bundle)
+        extracted.mkdir()
+        with zipfile.ZipFile(bundle) as archive:
+            archive.extractall(extracted)
+        return bundle, extracted
+
+    def test_source_only_bundle_build_verify_and_excludes_other_tree_files(self) -> None:
+        output = self.root / "kit.zip"
+        result = offline_kit.build_bundle(Path(__file__).parent, output)
+        self.assertTrue(result["valid"])
+        self.assertTrue(result["source_only"])
+        self.assertFalse(result["runtime_or_model_included"])
+        with zipfile.ZipFile(output) as archive:
+            names = set(archive.namelist())
+        self.assertIn("flock_app/llama_cpp.py", names)
+        self.assertNotIn("flock.py", names)
+        self.assertFalse(any(name.startswith("fixtures/") or name.startswith("test_") for name in names))
+        self.assertFalse(any(name.lower().endswith((".gguf", ".sqlite3", ".env")) for name in names))
+
+    def test_bundle_preflight_rejects_model_database_secret_and_inside_source_output(self) -> None:
+        source = self._minimal_source()
+        with self.assertRaisesRegex(offline_kit.KitError, "outside the source tree"):
+            offline_kit.build_bundle(source, source / "kit.zip")
+        for name in ("weights.gguf", "session.sqlite3", ".env"):
+            candidate = source / "flock_app" / name
+            candidate.write_bytes(b"synthetic forbidden asset")
+            with self.subTest(name=name), self.assertRaisesRegex(offline_kit.KitError, "not allowed"):
+                offline_kit.build_bundle(source, self.root / f"{name}.zip")
+            candidate.unlink()
+
+    def test_bundle_verifier_rejects_tampered_entry_and_traversal(self) -> None:
+        source = self._minimal_source()
+        output = self.root / "kit.zip"
+        offline_kit.build_bundle(source, output)
+        tampered = self.root / "tampered.zip"
+        with zipfile.ZipFile(output) as original, zipfile.ZipFile(tampered, "w") as altered:
+            for item in original.infolist():
+                payload = original.read(item.filename)
+                if item.filename == "flock_app/cli.py":
+                    payload += b"# changed after manifest\n"
+                altered.writestr(item, payload)
+        with self.assertRaisesRegex(offline_kit.KitError, "digest mismatch"):
+            offline_kit.verify_bundle(tampered)
+
+        traversal = self.root / "traversal.zip"
+        with zipfile.ZipFile(output) as original, zipfile.ZipFile(traversal, "w") as altered:
+            for item in original.infolist():
+                altered.writestr(item, original.read(item.filename))
+            altered.writestr("../outside.txt", b"not allowed")
+        with self.assertRaisesRegex(offline_kit.KitError, "Unsafe bundle path"):
+            offline_kit.verify_bundle(traversal)
+
+    def test_extracted_preflight_checks_bundle_python_launcher_cli_without_model_calls(self) -> None:
+        bundle, extracted = self._bundle_and_extract()
+        report = offline_kit.preflight_extracted_bundle(bundle, extracted)
+        self.assertEqual(report["status"], "READY_FOR_CLI_ONLY")
+        self.assertEqual(report["model_calls"], 0)
+        statuses = {check["name"]: check["status"] for check in report["checks"]}
+        self.assertEqual(statuses["source bundle"], "pass")
+        self.assertEqual(statuses["Python"], "pass")
+        self.assertEqual(statuses["extracted files"], "pass")
+        self.assertEqual(statuses["launcher contract"], "pass")
+        self.assertEqual(statuses["CLI help"], "pass")
+        self.assertEqual(statuses["model/runtime"], "not_checked")
+        self.assertNotIn(str(self.root), json.dumps(report))
+
+    def test_extracted_preflight_reports_missing_artifact_and_missing_files(self) -> None:
+        bundle, extracted = self._bundle_and_extract()
+        missing_bundle = self.root / "missing-private-name.zip"
+        report = offline_kit.preflight_extracted_bundle(missing_bundle, extracted)
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertEqual(report["artifact"], "portable FLOCK source ZIP")
+        self.assertIn("Required source ZIP is missing", report["checks"][0]["detail"])
+        self.assertNotIn(str(self.root), json.dumps(report))
+
+        (extracted / "unexpected-local-note.txt").write_text("do not include", encoding="utf-8")
+        report = offline_kit.preflight_extracted_bundle(bundle, extracted)
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertIn("unexpected file(s)", next(check["detail"] for check in report["checks"] if check["name"] == "extracted files"))
+        self.assertNotIn("unexpected-local-note.txt", json.dumps(report))
+        (extracted / "unexpected-local-note.txt").unlink()
+
+        (extracted / "flock_app" / "cli.py").unlink()
+        report = offline_kit.preflight_extracted_bundle(bundle, extracted)
+        self.assertEqual(report["status"], "BLOCKED")
+        extracted_check = next(check for check in report["checks"] if check["name"] == "extracted files")
+        self.assertIn("flock_app/cli.py", extracted_check["detail"])
+        cli_check = next(check for check in report["checks"] if check["name"] == "CLI help")
+        self.assertEqual(cli_check["status"], "not_run")
+
+    def test_extracted_preflight_reports_mismatched_artifact_without_local_details(self) -> None:
+        bundle, extracted = self._bundle_and_extract()
+        readme = extracted / "README.md"
+        original = readme.read_bytes()
+        readme.write_bytes(b"X" * len(original))
+        report = offline_kit.preflight_extracted_bundle(bundle, extracted)
+        self.assertEqual(report["status"], "BLOCKED")
+        extracted_check = next(check for check in report["checks"] if check["name"] == "extracted files")
+        self.assertIn("a file differs from its archive digest", extracted_check["detail"])
+        self.assertNotIn("README.md", extracted_check["detail"])
+        self.assertNotIn(str(self.root), json.dumps(report))
+        self.assertEqual(next(check["status"] for check in report["checks"] if check["name"] == "CLI help"), "not_run")
+
+    def test_extracted_preflight_blocks_old_python_bad_launcher_and_cli_failure(self) -> None:
+        source = self._minimal_source()
+        bundle, extracted = self._bundle_and_extract(source)
+        report = offline_kit.preflight_extracted_bundle(bundle, extracted, runtime_version=(3, 10, 9))
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertIn("below required 3.11+", next(check["detail"] for check in report["checks"] if check["name"] == "Python"))
+        self.assertEqual(next(check["status"] for check in report["checks"] if check["name"] == "CLI help"), "not_run")
+
+        bad_source = self.root / "bad-launcher-source"
+        bad_source.mkdir()
+        for name in offline_kit.ROOT_FILES:
+            (bad_source / name).write_text(f"synthetic {name}\n", encoding="utf-8")
+        for name in ("__init__.py", "__main__.py", "cli.py"):
+            (bad_source / "flock_app").mkdir(exist_ok=True)
+            (bad_source / "flock_app" / name).write_text("print('usage: fixture')\n", encoding="utf-8")
+        bad_bundle, bad_extract = self._bundle_and_extract(bad_source)
+        report = offline_kit.preflight_extracted_bundle(bad_bundle, bad_extract)
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertEqual(next(check["status"] for check in report["checks"] if check["name"] == "launcher contract"), "blocked")
+        self.assertEqual(next(check["status"] for check in report["checks"] if check["name"] == "CLI help"), "not_run")
+
+        failing_source = self.root / "failing-cli-source"
+        failing_source.mkdir()
+        for name in offline_kit.ROOT_FILES:
+            (failing_source / name).write_text(f"synthetic {name}\n", encoding="utf-8")
+        (failing_source / "Start-Flock.ps1").write_text("# Python 3.11+\n& py -3 -m flock_app desk --port $Port\n", encoding="utf-8")
+        failing_app = failing_source / "flock_app"
+        failing_app.mkdir()
+        (failing_app / "__init__.py").write_text("", encoding="utf-8")
+        (failing_app / "cli.py").write_text("", encoding="utf-8")
+        (failing_app / "__main__.py").write_text("import sys\nprint('private fixture output')\nraise SystemExit(23)\n", encoding="utf-8")
+        failing_bundle, failing_extract = self._bundle_and_extract(failing_source)
+        report = offline_kit.preflight_extracted_bundle(failing_bundle, failing_extract)
+        self.assertEqual(report["status"], "BLOCKED")
+        cli_check = next(check for check in report["checks"] if check["name"] == "CLI help")
+        self.assertEqual(cli_check["status"], "blocked")
+        self.assertIn("code 23", cli_check["detail"])
+        self.assertNotIn("private fixture output", json.dumps(report))
+        self.assertNotIn(str(self.root), json.dumps(report))
 
 
 class Stage4AStudioTests(unittest.TestCase):
