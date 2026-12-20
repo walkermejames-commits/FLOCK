@@ -65,6 +65,11 @@ class DeskServer(ThreadingHTTPServer):
         if tailscale_host is not None and not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+ts\.net", tailscale_host.lower()):
             raise ValueError("Tailscale host must be a DNS name ending in .ts.net")
         self.tailscale_host = tailscale_host.lower() if tailscale_host else None
+        self.cpu_validation = getattr(model_adapter, "adapter_key", None) == "desk_cpu_validation"
+        if self.cpu_validation and (data_dir is None or tailscale_host is not None):
+            raise ValueError("CPU validation requires an explicit data directory and loopback only")
+        self.host_id = "this_cpu" if self.cpu_validation else "msi"
+        self.host_label = "This computer (CPU validation)" if self.cpu_validation else "This computer (MSI)"
         self.data_path = Path(data_dir).resolve() if data_dir else db.default_data_dir()
         self.data_path.mkdir(parents=True, exist_ok=True)
         if os.name != "nt":
@@ -439,14 +444,17 @@ def _handler_for(server: DeskServer) -> type[BaseHTTPRequestHandler]:
             if parsed.path == "/api/model-routes":
                 try:
                     models = server.model_adapter.list_models()
-                    locality = "simulated_fixture" if server.model_adapter.adapter_key == "test_fixture_http" else "unverified"
-                    self._json(200, {"default": {"host_id": "msi", "host": "This computer (MSI)", "provider": server.model_adapter.provider_label, "locality": locality},
+                    locality = "loopback_cpu" if server.cpu_validation else (
+                        "simulated_fixture" if server.model_adapter.adapter_key == "test_fixture_http" else "unverified")
+                    self._json(200, {"default": {"host_id": server.host_id, "host": server.host_label, "provider": server.model_adapter.provider_label, "locality": locality},
                         "models": [{"name": model.name, "size_bytes": model.size, "digest": model.digest} for model in models],
-                        "routes": [connections.NamedModelRoute.local_msi(model.name).__dict__ for model in models],
+                        "routes": [(connections.NamedModelRoute(server.host_id, server.host_label, server.model_adapter.provider_label, model.name, locality)
+                                    if server.cpu_validation else connections.NamedModelRoute.local_msi(model.name)).__dict__ for model in models],
                         "available": True, "cloud": {"provider": "OpenAI API", "destination": "api.openai.com", "state": "manual_only", "spend_eligible": False}})
                 except ModelError as exc:
-                    locality = "simulated_fixture" if server.model_adapter.adapter_key == "test_fixture_http" else "unverified"
-                    self._json(200, {"default": {"host_id": "msi", "host": "This computer (MSI)", "provider": server.model_adapter.provider_label, "locality": locality},
+                    locality = "loopback_cpu" if server.cpu_validation else (
+                        "simulated_fixture" if server.model_adapter.adapter_key == "test_fixture_http" else "unverified")
+                    self._json(200, {"default": {"host_id": server.host_id, "host": server.host_label, "provider": server.model_adapter.provider_label, "locality": locality},
                         "models": [], "routes": [], "available": False, "reason": str(exc),
                         "cloud": {"provider": "OpenAI API", "destination": "api.openai.com", "state": "manual_only", "spend_eligible": False}})
                 return
@@ -517,8 +525,8 @@ def _handler_for(server: DeskServer) -> type[BaseHTTPRequestHandler]:
                 if sensitivity != "ordinary":
                     self._json(HTTPStatus.FORBIDDEN, {"error": "Sensitive/private jobs cannot use the durable desk route while model locality and private isolation are unverified"})
                     return
-                if body.get("provider") != "local" or body.get("host_id") != "msi":
-                    self._json(HTTPStatus.FORBIDDEN, {"error": "Only the named local MSI route can start a durable job; cloud routes are preview-only"})
+                if body.get("provider") != "local" or body.get("host_id") != server.host_id:
+                    self._json(HTTPStatus.FORBIDDEN, {"error": "Only the named local route can start a durable job; cloud routes are preview-only"})
                     return
                 model, project, goal = body.get("model"), body.get("project"), body.get("goal")
                 if not all(isinstance(value, str) for value in (model, project, goal)) or not model.strip() or not project.strip() or not goal.strip():
@@ -561,9 +569,12 @@ def _handler_for(server: DeskServer) -> type[BaseHTTPRequestHandler]:
                     server._job_lock.release()
                     self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Task was not started: {type(exc).__name__}"})
                     return
-                self._json(HTTPStatus.ACCEPTED, {"accepted": True, "job": job_id, "host": "This computer (MSI)", "provider": server.model_adapter.provider_label, "model": model, "adapter_key": server.model_adapter.adapter_key})
+                self._json(HTTPStatus.ACCEPTED, {"accepted": True, "job": job_id, "host": server.host_label, "provider": server.model_adapter.provider_label, "model": model, "adapter_key": server.model_adapter.adapter_key})
                 return
             if self.path.startswith("/api/openai/"):
+                if server.cpu_validation:
+                    self._json(HTTPStatus.FORBIDDEN, {"error": "External inference is disabled in the CPU validation build"})
+                    return
                 operation = self.path.rsplit("/", 1)[-1]
                 if operation == "cancel":
                     if set(body) != {"approval_id"} or not isinstance(body.get("approval_id"), str):

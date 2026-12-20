@@ -112,7 +112,7 @@ def create_job(db: sqlite3.Connection, project: str, goal: str, model: str, simu
     if not model.strip() or len(model) > 200:
         raise ValueError("Choose an exact installed model name")
     route = "simulated" if simulated else "ollama_unverified"
-    if adapter_key not in {"tower_admitted", "test_fixture_http", "simulated"}:
+    if adapter_key not in {"tower_admitted", "test_fixture_http", "simulated", "desk_cpu_validation"}:
         raise ValueError("Unsupported local model adapter")
     snapshot = {"destination": "this computer", "change_mode": "read_only", "spend_limit": 0, "runtime_locality": "simulated" if simulated else "unverified", "sensitivity": "ordinary"}
     snapshot.update(policy or {})

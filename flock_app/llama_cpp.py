@@ -140,7 +140,7 @@ def inspect_gguf(model: Path | str, available_memory_bytes: int | None = None, h
     return {"path": str(path), "sha256": _sha256(path), "size_bytes": size, "gguf_version": version, "tensor_count": tensor_count, "metadata_count": metadata_count, "available_memory_bytes": available_memory_bytes, "headroom_bytes": headroom_bytes, "memory_fit": fit, "downloaded": False}
 
 
-def launch_cpu_server(binary: Path | str, model: Path | str, *, required_isa: str, threads: int, context: int, port: int = 8080) -> subprocess.Popen[bytes]:
+def launch_cpu_server(binary: Path | str, model: Path | str, *, required_isa: str, threads: int, context: int, port: int = 8080, model_alias: str | None = None, api_key_file: Path | None = None) -> subprocess.Popen[bytes]:
     """Run one explicitly selected llama-server as a foreground CPU-only child."""
     runtime = inspect_runtime(binary, required_isa)
     if not runtime["can_launch"]:
@@ -156,14 +156,25 @@ def launch_cpu_server(binary: Path | str, model: Path | str, *, required_isa: st
         raise RuntimeError("Context must be 512..32768 and port must be 1024..65535")
     env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP") if key in os.environ}
     argv = [str(Path(binary).resolve()), "--model", str(Path(model).resolve()), "--host", "127.0.0.1", "--port", str(port), "--threads", str(threads), "--ctx-size", str(context), "--n-gpu-layers", "0"]
+    if model_alias is not None:
+        if not model_alias.isascii() or not model_alias.replace("-", "").replace(".", "").isalnum() or len(model_alias) > 100:
+            raise RuntimeError("Invalid local model alias")
+        argv += ["--alias", model_alias]
+    if api_key_file is not None:
+        argv += ["--api-key-file", str(api_key_file.resolve(strict=True))]
     return subprocess.Popen(argv, cwd=str(Path(binary).resolve().parent), env=env)
 
 
-def chat(server_port: int, model_id: str, prompt: str, cancel: Callable[[], bool] | None = None, timeout: float = 180.0) -> dict[str, Any]:
+def chat(server_port: int, model_id: str, prompt: str, cancel: Callable[[], bool] | None = None, timeout: float = 180.0, *, max_tokens: int | None = None, api_key: str | None = None) -> dict[str, Any]:
     """Call only a loopback llama.cpp OpenAI-compatible streaming endpoint."""
     if not 1024 <= server_port <= 65535 or not model_id or len(model_id) > 200 or not prompt.strip() or len(prompt) > 10_000:
         raise RuntimeError("Invalid local server port, model id, or bounded prompt")
-    body = json.dumps({"model": model_id, "messages": [{"role": "user", "content": prompt}], "stream": True}, ensure_ascii=False).encode("utf-8")
+    request = {"model": model_id, "messages": [{"role": "user", "content": prompt}], "stream": True}
+    if max_tokens is not None:
+        if not 1 <= max_tokens <= 1024:
+            raise RuntimeError("Invalid CPU token limit")
+        request["max_tokens"] = max_tokens
+    body = json.dumps(request, ensure_ascii=False).encode("utf-8")
     if len(body) > 64_000:
         raise RuntimeError("Request exceeds the 64 KB limit")
     conn = http.client.HTTPConnection("127.0.0.1", server_port, timeout=5)
@@ -175,7 +186,10 @@ def chat(server_port: int, model_id: str, prompt: str, cancel: Callable[[], bool
     saw_done = False
     finish_reason: str | None = None
     try:
-        conn.request("POST", "/v1/chat/completions", body=body, headers={"Content-Type": "application/json", "Accept": "text/event-stream"})
+        headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+        if api_key is not None:
+            headers["Authorization"] = f"Bearer {api_key}"
+        conn.request("POST", "/v1/chat/completions", body=body, headers=headers)
         response = conn.getresponse()
         if response.status != 200:
             raise RuntimeError(f"llama.cpp server returned HTTP {response.status}; no retry or route change was attempted")

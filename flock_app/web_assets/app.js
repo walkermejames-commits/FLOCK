@@ -294,6 +294,7 @@ clearPersonaPreview();
 
   let openaiPreview = null;
   let openaiApproval = null;
+  let localHostId = "";
   let localRouteSummary = "This computer (MSI) · Tower admission bridge · locality unverified";
   function openaiRouteBody() {
     const context = document.querySelector("#openai-context").value;
@@ -322,6 +323,7 @@ clearPersonaPreview();
   document.querySelector("#refresh-models").addEventListener("click", async () => {
     const status = document.querySelector("#local-route-status");
     try {
+      localHostId = "";
       const data = await request("/api/model-routes");
       const select = document.querySelector("#local-model"); select.replaceChildren();
       if (!data.available || !data.models.length) {
@@ -330,7 +332,8 @@ clearPersonaPreview();
       }
       select.add(new Option("Choose exact installed model", ""));
       for (const model of data.models) select.add(new Option(model.name, model.name));
-      const localityLabel = data.default.locality === "simulated_fixture" ? "SIMULATED fixture; no live model or GPU" : "locality unverified";
+      localHostId = data.default.host_id;
+      const localityLabel = data.default.locality === "loopback_cpu" ? "CPU test build; clean offline guest not yet verified" : data.default.locality === "simulated_fixture" ? "SIMULATED fixture; no live model or GPU" : "locality unverified";
       localRouteSummary = `${data.default.host} · ${data.default.provider} · ${localityLabel}`;
       text(document.querySelector("#route-destination"), localRouteSummary);
       text(status, `${data.default.host} · ${data.default.provider} · ${data.models.length} installed model(s); ${localityLabel}.`);
@@ -342,7 +345,8 @@ clearPersonaPreview();
     const project = document.querySelector("#route-project").value;
     try {
       const sensitivity = document.querySelector("#route-sensitive").checked ? "sensitive" : "ordinary";
-      const result = await request("/api/tasks", { method: "POST", body: JSON.stringify({ provider: "local", host_id: "msi", model, project, goal, sensitivity }) });
+      if (!localHostId) throw new Error("Refresh the local model list before starting");
+      const result = await request("/api/tasks", { method: "POST", body: JSON.stringify({ provider: "local", host_id: localHostId, model, project, goal, sensitivity }) });
       notify(`Job ${result.job} started on ${result.host} · ${result.provider} · ${result.model}.`);
       await refreshJobs();
     } catch (error) { notify(`Local job was not started: ${error.message}`); }

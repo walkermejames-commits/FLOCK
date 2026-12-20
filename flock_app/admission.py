@@ -42,6 +42,8 @@ class TowerAdmissionAdapter:
 def provider_label_for_key(key: str) -> str:
     if key == "tower_admitted":
         return "Tower-admitted local Ollama · locality unverified"
+    if key == "desk_cpu_validation":
+        return "Local CPU (llama.cpp validation build)"
     if key == "test_fixture_http":
         return "SIMULATED local HTTP fixture · no GPU or external provider"
     if key == "simulated":
@@ -49,11 +51,11 @@ def provider_label_for_key(key: str) -> str:
     return "Unsupported adapter · blocked"
 
 
-ALLOWED_ADAPTER_KEYS = frozenset({"tower_admitted", "test_fixture_http", "simulated"})
+ALLOWED_ADAPTER_KEYS = frozenset({"tower_admitted", "test_fixture_http", "simulated", "desk_cpu_validation"})
 
 
 def validate_adapter(adapter: LocalModelAdmission) -> None:
     if adapter.adapter_key not in ALLOWED_ADAPTER_KEYS:
-        raise ModelError("Unsupported local model adapter; FLOCK only admits Tower or explicit test fixtures")
+        raise ModelError("Unsupported local model adapter; FLOCK only admits explicitly allowed routes")
     if not isinstance(adapter.provider_label, str) or not adapter.provider_label.strip():
         raise ModelError("Local model adapter is missing its provider label")
