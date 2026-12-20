@@ -23,7 +23,7 @@ from . import studio
 from . import connections
 from . import replay
 from . import backups
-from . import web
+from . import web, phone_bridge
 from .jobs import JobBusy, cancel, run_job
 from .runner import ModelError, generate, list_models, simulated_answer
 
@@ -43,6 +43,8 @@ def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="python -m flock_app", description="Flock local job and project workshop")
     p.add_argument("--data-dir", help="Local application data directory (default: OS application data folder)")
     sub = p.add_subparsers(dest="command", required=True)
+    phone = sub.add_parser("phone", help="Closed phone bridge review and capability status")
+    phone.add_argument("phone_command", choices=("status", "review", "voice-status"))
     sub.add_parser("doctor", help="Report observed machine/runtime capabilities")
     sub.add_parser("models", help="List installed local models reported by the selected gateway")
     ask = sub.add_parser("ask", help="Create and run a read-only answer job")
@@ -311,6 +313,10 @@ def _ask(a: argparse.Namespace, path: Path) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.command == "phone":
+        action = {"status": phone_bridge.status, "review": phone_bridge.review, "voice-status": phone_bridge.voice_status}
+        print(json.dumps(action[args.phone_command](), indent=2))
+        return 0
     if args.command == "doctor":
         return _doctor()
     if args.command == "models":
