@@ -168,7 +168,7 @@ def require_runtime(exe, expect_missing):
         print(json.dumps({"runtime_prerequisite_passed": True}), flush=True)
 
 
-def main(kit, exercise=None, *, app_local_vc=None, verify_sandbox=False, test_missing_runtime=False):
+def main(kit, exercise=None, *, app_local_vc=None, verify_sandbox=False, test_missing_runtime=False, preflight_only=False):
     archive = kit / "llama-b13397-bin-win-cpu-x64.zip"
     model = kit / "Qwen3-1.7B-Q4_K_M.gguf"
     require(llama_cpp._sha256(archive) == ARCHIVE_HASH and llama_cpp._sha256(model) == MODEL_HASH,
@@ -196,7 +196,10 @@ def main(kit, exercise=None, *, app_local_vc=None, verify_sandbox=False, test_mi
                         f"Unapproved or missing app-local Visual C++ dependency: {name}")
                 with dep.open("rb") as source, (exe.parent / name).open("xb") as destination:
                     shutil.copyfileobj(source, destination)
-        require_runtime(exe, False)
+        llama_cpp.require_windows_cpu_prerequisite(exe)
+        print(json.dumps({"runtime_prerequisite_passed": True}), flush=True)
+        if preflight_only:
+            return
         port = cpu_port()
         api_key = secrets.token_urlsafe(32)
         key_file = root / "runtime-key.txt"
@@ -246,6 +249,7 @@ if __name__ == "__main__":
     parser.add_argument("--app-local-vc", type=Path, help="Private allowlisted, hash-pinned dependency directory")
     parser.add_argument("--verify-sandbox", action="store_true")
     parser.add_argument("--test-missing-runtime", action="store_true")
+    parser.add_argument("--preflight-only", action="store_true", help="Verify inputs and native runtime without starting Desk")
     opts = parser.parse_args()
     main(opts.kit.resolve(strict=True), app_local_vc=opts.app_local_vc, verify_sandbox=opts.verify_sandbox,
-         test_missing_runtime=opts.test_missing_runtime)
+         test_missing_runtime=opts.test_missing_runtime, preflight_only=opts.preflight_only)

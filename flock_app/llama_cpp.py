@@ -140,6 +140,34 @@ def inspect_gguf(model: Path | str, available_memory_bytes: int | None = None, h
     return {"path": str(path), "sha256": _sha256(path), "size_bytes": size, "gguf_version": version, "tensor_count": tensor_count, "metadata_count": metadata_count, "available_memory_bytes": available_memory_bytes, "headroom_bytes": headroom_bytes, "memory_fit": fit, "downloaded": False}
 
 
+def require_windows_cpu_prerequisite(binary: Path | str) -> None:
+    """Fail closed before the explicit Windows CPU validation lane opens Desk."""
+    if os.name != "nt":
+        return
+    import ctypes
+    executable = Path(binary).resolve(strict=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    previous = ctypes.c_uint()
+    if not kernel.SetThreadErrorMode(0x8003, ctypes.byref(previous)):
+        raise RuntimeError("Could not set Windows CPU loader diagnostics; Desk was not started")
+    try:
+        try:
+            probe = subprocess.run([str(executable), "--version"], cwd=executable.parent,
+                                   capture_output=True, timeout=12)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError("Windows CPU prerequisite probe did not complete; Desk was not started") from exc
+    finally:
+        kernel.SetThreadErrorMode(previous.value, None)
+    status = probe.returncode & 0xFFFFFFFF
+    if status == 0xC0000135:
+        raise RuntimeError("Windows CPU runtime dependency missing (0xC0000135). Install or repair the "
+                           "official Microsoft Visual C++ v14 x64 Redistributable and check the pinned "
+                           "runtime archive. Desk was not started; no fallback.")
+    if status:
+        raise RuntimeError(f"Windows CPU runtime prerequisite failed (0x{status:08X}); "
+                           "Desk was not started; no fallback.")
+
+
 def launch_cpu_server(binary: Path | str, model: Path | str, *, required_isa: str, threads: int, context: int, port: int = 8080, model_alias: str | None = None, api_key_file: Path | None = None) -> subprocess.Popen[bytes]:
     """Run one explicitly selected llama-server as a foreground CPU-only child."""
     runtime = inspect_runtime(binary, required_isa)

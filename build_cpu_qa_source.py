@@ -16,7 +16,7 @@ FILES = [
     "fixtures/recovery_demo.py",
     "fixtures/timeout_bug.py",
     "fixtures/timeout_fixed.py",
-    "FLOCK-Desk-CPU-QA-v0.1.md",
+    "FLOCK-Desk-CPU-QA-v0.2.md",
     "FLOCK.md",
     "flock.py",
     "flock_app/__init__.py",
@@ -62,7 +62,7 @@ def build(root: Path, archive: Path) -> str:
             raise ValueError(f"Missing or unsafe allowlisted file: {name}")
         payloads[name] = p.read_bytes()
     items = {name: hashlib.sha256(data).hexdigest() for name,data in payloads.items()}
-    manifest = {"version":"0.1", "kind":"review-only source", "included_files":items,
+    manifest = {"version":"0.2", "kind":"review-only source", "included_files":items,
                 "no_binaries_or_weights":True}
     with zipfile.ZipFile(archive,"x") as z:
         for name,data in (list(payloads.items()) +
