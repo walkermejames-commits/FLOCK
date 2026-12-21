@@ -29,7 +29,15 @@
     return payload;
   }
 
+  function resetPlayground() {
+    const fixture = document.querySelector("#playground-fixture").value;
+    const notes = fixture === "notes";
+    text(document.querySelector("#playground-input"), "Evidence A: package opens. Evidence B: clean-install result missing.");
+    text(document.querySelector("#playground-output"), "");
+    return notes;
+  }
   function showLogin() {
+    resetPlayground();
     clearInterval(pollTimer);
     csrf = "";
 personaLoaded = false;
@@ -474,6 +482,12 @@ clearPersonaPreview();
     showLogin();
   });
   for (const button of document.querySelectorAll(".views button")) button.addEventListener("click", () => switchView(button.dataset.view));
+  document.querySelector("#playground-fixture").addEventListener("change", resetPlayground);
+  document.querySelector("#playground-run").addEventListener("click", () => {
+    const notes = resetPlayground();
+    text(document.querySelector("#playground-output"), notes ? "Archivist (simulated): record A as observed and B as missing. Do not label the build verified." : "Reviewer (simulated): hold release. Reconsider after a recorded clean-install result.");
+  });
+  resetPlayground();
   for (const button of document.querySelectorAll(".refresh")) button.addEventListener("click", refreshView);
   document.querySelector("#memory-project").addEventListener("change", refreshMemory);
   document.querySelector("#resume").addEventListener("click", async () => {

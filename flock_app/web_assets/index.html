@@ -51,6 +51,7 @@
 
       <nav class="views" aria-label="Desk views">
         <button data-view="desk" aria-current="page">Desk</button>
+        <button data-view="playground">Playground</button>
         <button data-view="jobs">Jobs</button>
         <button data-view="memory">Memory</button>
         <button data-view="machines">Machines</button>
@@ -118,6 +119,19 @@
 </section>
       </section>
 
+      <section id="view-playground" class="view" hidden aria-labelledby="playground-title">
+        <h2 id="playground-title">Playground</h2>
+        <p><strong>Simulation only.</strong> These fixed examples run in this browser. No model calls, tools, jobs or saved history.</p>
+        <label for="playground-fixture">Synthetic seat</label>
+        <select id="playground-fixture">
+          <option value="notes">Archivist</option>
+          <option value="release">Reviewer</option>
+        </select>
+        <p><strong>Task:</strong> Decide whether the sample build is ready for release.</p>
+        <p id="playground-input"></p>
+        <button id="playground-run" type="button">Run simulated example</button>
+        <p id="playground-output" role="status" aria-live="polite"></p>
+      </section>
       <section id="view-jobs" class="view" hidden aria-labelledby="jobs-title">
         <div class="section-heading"><div><p class="small-note">Saved locally</p><h2 id="jobs-title">Jobs</h2></div><button class="quiet-button refresh" type="button">Refresh</button></div>
         <div id="jobs-list" class="list-region"></div>

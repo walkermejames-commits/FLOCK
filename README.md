@@ -20,6 +20,8 @@ cd C:\Users\imedt\Flock
 
 Keep that terminal open, then open `http://127.0.0.1:8765/` and enter the one-session access code shown in the terminal. If port 8765 is already occupied, run the script with `-Port 8766`.
 
+In Desk, open **Playground** to try a single release-readiness fixture with two synthetic seats. This preview is deterministic and runs only in the browser. It does not call a model, start a job, execute tools, or save a result. Interviews, appeals, the full seat roster, and Bot Forge are not part of this preview.
+
 For individual CLI commands and acceptance checks:
 
 ```powershell

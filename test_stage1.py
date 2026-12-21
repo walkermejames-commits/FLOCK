@@ -1008,6 +1008,19 @@ class Stage5DeskTests(unittest.TestCase):
         self.thread.join(2)
         self.temp.cleanup()
 
+    def test_playground_is_served_as_an_explicit_simulation(self):
+        status, _, html = self.call("GET", "/")
+        self.assertEqual(status, 200)
+        for marker in (b'data-view="playground"', b'id="view-playground"', b"Simulation only", b"Archivist", b"Reviewer"):
+            self.assertIn(marker, html)
+        status, _, js = self.call("GET", "/app.js")
+        self.assertEqual(status, 200)
+        handler = js.split(b'document.querySelector("#playground-run").addEventListener', 1)[1].split(b'resetPlayground();\n  for', 1)[0]
+        self.assertIn(b"Evidence A: package opens", js)
+        self.assertIn(b"Reviewer (simulated)", handler)
+        for prohibited in (b"request(", b"fetch(", b"localStorage", b"sessionStorage"):
+            self.assertNotIn(prohibited, handler)
+
     def call(self, method: str, path: str, body: object | None = None, *, origin: str | None = None, cookie: str | None = None, csrf: str | None = None, host: str | None = None):
         headers = {}
         if origin is not None:
