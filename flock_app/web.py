@@ -376,7 +376,7 @@ def _handler_for(server: DeskServer) -> type[BaseHTTPRequestHandler]:
                 if not self._host_ok() or session is None:
                     self._json(HTTPStatus.UNAUTHORIZED, {"authenticated": False})
                 else:
-                    self._json(200, {"authenticated": True, "csrf": session[1], "access_scope": "loopback" if server.tailscale_host is None else f"loopback and {server.tailscale_host}; revoke devices in Tailscale admin"})
+                    self._json(200, {"authenticated": True, "csrf": session[1], "cpu_validation": server.cpu_validation, "access_scope": "loopback" if server.tailscale_host is None else f"loopback and {server.tailscale_host}; revoke devices in Tailscale admin"})
                 return
             if not self._authorized():
                 return

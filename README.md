@@ -122,3 +122,5 @@ archive and model listed in FLOCK-Desk-CPU-QA-v0.2.md. Nothing is downloaded.
 This is a loopback-only test session with disposable Desk data, no cloud
 fallback, and no saved changes to your normal Desk. Press Ctrl+C to stop it.
 Without -CpuKit, the Windows launcher behaves as before.
+
+In the optional Windows CPU test session, Playground also runs a fixed release-evidence exercise on the pinned local CPU model. Its answer is shown separately from the simulation; a fixed answer key flags incorrect results. It cannot release anything or run tools.

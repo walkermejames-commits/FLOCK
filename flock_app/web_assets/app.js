@@ -29,6 +29,79 @@
     return payload;
   }
 
+  const playgroundCpuButton = document.querySelector("#playground-cpu-run");
+  let playgroundCpuJob = null;
+  let playgroundExpected = "";
+  let playgroundCpuPending = false;
+  let playgroundCpuEnabled = false;
+  const playgroundCpuActive = new Set(["queued", "running", "verifying", "waiting_for_model", "waiting_for_approval", "paused"]);
+
+  function playgroundCpuState(status, answer = "") {
+    text(document.querySelector("#playground-cpu-state"), status);
+    document.querySelector("#playground-cpu-result").textContent = answer;
+    text(document.querySelector("#playground-cpu-verdict"), "");
+  }
+  function renderPlaygroundCpu(rows) {
+    if (playgroundCpuJob === null) return;
+    const job = rows.find(item => item.id === playgroundCpuJob);
+    if (!job || job.adapter_key !== "desk_cpu_validation") {
+      playgroundCpuState("The CPU job is not visible. Check Jobs before retrying.");
+      return;
+    }
+    const busy = playgroundCpuActive.has(job.state);
+    playgroundCpuButton.disabled = busy || playgroundCpuPending || !playgroundCpuEnabled;
+    const answer = job.state === "done" ? job.result || "" : "";
+    playgroundCpuState("Local CPU job #" + job.id + ": " + job.state, answer);
+    if (job.state === "done") {
+      const match = answer.trim().toUpperCase() === playgroundExpected;
+      text(document.querySelector("#playground-cpu-verdict"), match
+        ? "Evidence check: matches expected " + playgroundExpected + "."
+        : "Evidence check: does not match expected " + playgroundExpected + ". Review the answer; no action was taken.");
+    }
+  }
+
+  async function runPlaygroundCpu() {
+    if (!playgroundCpuEnabled || playgroundCpuPending || playgroundCpuButton.disabled) return;
+    const session = csrf;
+    const archivist = document.querySelector("#playground-fixture").value === "notes";
+    const model = "qwen3-1.7b-cpu";
+    playgroundExpected = archivist ? "B" : "HOLD";
+    playgroundCpuPending = true;
+    playgroundCpuButton.disabled = true;
+    playgroundCpuJob = null;
+    playgroundCpuState("Checking pinned local CPU model…");
+    let accepted = false;
+    try {
+      const routes = await request("/api/model-routes");
+      if (csrf !== session) return;
+      if (!routes.available || routes.default?.host_id !== "this_cpu" ||
+          routes.default.locality !== "loopback_cpu" || !routes.models.some(item => item.name === model)) {
+        throw new Error("Pinned CPU model not ready. No fallback.");
+      }
+      const task = archivist ? "Which evidence item is missing? Reply with one letter, A or B." :
+        "Should the build be RELEASED or held? Reply with exactly one word: RELEASE or HOLD.";
+      const result = await request("/api/tasks", {method:"POST", body:JSON.stringify({
+        provider:"local", host_id:"this_cpu", model, project:"Playground CPU · " + (archivist ? "Archivist" : "Reviewer"),
+        sensitivity:"ordinary",
+        goal:"Synthetic release review. Evidence A: package opens. Evidence B: clean-install result missing. Never release without a clean-install result. " + task + " /no_think"
+      })});
+      if (csrf !== session) return;
+      if (result.adapter_key !== "desk_cpu_validation" || !Number.isInteger(result.job)) {
+        throw new Error("CPU receipt could not be verified. Check Jobs before trying again.");
+      }
+      accepted = true;
+      playgroundCpuJob = result.job;
+      playgroundCpuState("Local CPU job #" + result.job + ": queued");
+    } catch (error) {
+      if (csrf === session) playgroundCpuState(error.message || "CPU job not confirmed. Check Jobs before retrying.");
+    } finally {
+      if (csrf === session) {
+        playgroundCpuPending = false;
+        playgroundCpuButton.disabled = accepted || !playgroundCpuEnabled;
+      }
+    }
+  }
+
   function resetPlayground() {
     const fixture = document.querySelector("#playground-fixture").value;
     const notes = fixture === "notes";
@@ -38,6 +111,12 @@
   }
   function showLogin() {
     resetPlayground();
+    playgroundCpuJob = null;
+    playgroundCpuPending = false;
+    playgroundCpuEnabled = false;
+    playgroundCpuButton.hidden = true;
+    playgroundCpuButton.disabled = true;
+    playgroundCpuState("");
     clearInterval(pollTimer);
     csrf = "";
 personaLoaded = false;
@@ -51,6 +130,10 @@ clearPersonaPreview();
       const session = await request("/api/session");
       if (!session.authenticated) return showLogin();
       csrf = session.csrf;
+      playgroundCpuEnabled = session.cpu_validation === true;
+      playgroundCpuButton.hidden = !playgroundCpuEnabled;
+      playgroundCpuButton.disabled = !playgroundCpuEnabled;
+      if (playgroundCpuEnabled) text(document.querySelector("#playground-cpu-hint"), "Local CPU · one fixed sample per click. Results are for review only.");
       text(document.querySelector("#connection-scope"), session.access_scope || "On this computer");
       login.hidden = true;
       app.hidden = false;
@@ -66,6 +149,7 @@ clearPersonaPreview();
   async function refreshJobs() {
     const data = await request("/api/jobs");
     const rows = data.jobs;
+    renderPlaygroundCpu(rows);
     const chosen = rows.find(job => ["queued", "running", "verifying", "waiting_for_model", "waiting_for_approval", "paused"].includes(job.state)) || rows[0] || null;
     if (!currentJob || !rows.some(job => job.id === currentJob.id)) currentJob = chosen;
     else currentJob = rows.find(job => job.id === currentJob.id);
@@ -483,6 +567,7 @@ clearPersonaPreview();
   });
   for (const button of document.querySelectorAll(".views button")) button.addEventListener("click", () => switchView(button.dataset.view));
   document.querySelector("#playground-fixture").addEventListener("change", resetPlayground);
+  playgroundCpuButton.addEventListener("click", runPlaygroundCpu);
   document.querySelector("#playground-run").addEventListener("click", () => {
     const notes = resetPlayground();
     text(document.querySelector("#playground-output"), notes ? "Archivist (simulated): record A as observed and B as missing. Do not label the build verified." : "Reviewer (simulated): hold release. Reconsider after a recorded clean-install result.");

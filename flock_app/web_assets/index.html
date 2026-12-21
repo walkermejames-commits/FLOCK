@@ -121,7 +121,7 @@
 
       <section id="view-playground" class="view" hidden aria-labelledby="playground-title">
         <h2 id="playground-title">Playground</h2>
-        <p><strong>Simulation only.</strong> These fixed examples run in this browser. No model calls, tools, jobs or saved history.</p>
+        <p>The simulation runs in this browser without a model. The CPU exercise runs only when you choose it, with sample data and no tools or cloud fallback.</p>
         <label for="playground-fixture">Synthetic seat</label>
         <select id="playground-fixture">
           <option value="notes">Archivist</option>
@@ -131,6 +131,11 @@
         <p id="playground-input"></p>
         <button id="playground-run" type="button">Run simulated example</button>
         <p id="playground-output" role="status" aria-live="polite"></p>
+        <p id="playground-cpu-hint">The real CPU exercise requires the Windows launcher with the approved CPU kit.</p>
+        <button id="playground-cpu-run" type="button" hidden disabled>Run on local CPU</button>
+        <p id="playground-cpu-state" role="status" aria-live="polite"></p>
+        <pre id="playground-cpu-result" aria-label="Local model answer"></pre>
+        <p id="playground-cpu-verdict" role="status"></p>
       </section>
       <section id="view-jobs" class="view" hidden aria-labelledby="jobs-title">
         <div class="section-heading"><div><p class="small-note">Saved locally</p><h2 id="jobs-title">Jobs</h2></div><button class="quiet-button refresh" type="button">Refresh</button></div>
