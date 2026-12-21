@@ -740,10 +740,11 @@ def _handler_for(server: DeskServer) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
-def serve(port: int = 8765, data_dir: Path | str | None = None, tailscale_host: str | None = None) -> None:
+def serve(port: int = 8765, data_dir: Path | str | None = None, tailscale_host: str | None = None,
+          *, model_adapter: admission.LocalModelAdmission | None = None) -> None:
     if not 1024 <= port <= 65535:
         raise ValueError("Port must be between 1024 and 65535")
-    server = DeskServer(port, data_dir, tailscale_host=tailscale_host)
+    server = DeskServer(port, data_dir, tailscale_host=tailscale_host, model_adapter=model_adapter)
     print(f"Flock desk: http://127.0.0.1:{server.port}/", flush=True)
     print(f"One-session access code: {server.access_token}", flush=True)
     if server.tailscale_host:
@@ -759,3 +760,8 @@ def serve(port: int = 8765, data_dir: Path | str | None = None, tailscale_host: 
     finally:
         server.shutdown()
         server.server_close()
+        if server.cpu_validation:
+            with server._job_threads_lock:
+                jobs = list(server._job_threads)
+            for job in jobs:
+                job.join(45)

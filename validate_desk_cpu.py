@@ -1,4 +1,4 @@
-"""Opt-in, synthetic Windows CPU validation. Never started by the normal Desk CLI."""
+"""Opt-in, synthetic Windows CPU validation. With a pinned kit and disposable Desk data."""
 from __future__ import annotations
 
 import argparse
@@ -246,10 +246,23 @@ def main(kit, exercise=None, *, app_local_vc=None, verify_sandbox=False, test_mi
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kit", type=Path)
+    parser.add_argument("--desk-port", type=int, help="Open interactive loopback Desk with disposable data")
     parser.add_argument("--app-local-vc", type=Path, help="Private allowlisted, hash-pinned dependency directory")
     parser.add_argument("--verify-sandbox", action="store_true")
     parser.add_argument("--test-missing-runtime", action="store_true")
     parser.add_argument("--preflight-only", action="store_true", help="Verify inputs and native runtime without starting Desk")
     opts = parser.parse_args()
-    main(opts.kit.resolve(strict=True), app_local_vc=opts.app_local_vc, verify_sandbox=opts.verify_sandbox,
-         test_missing_runtime=opts.test_missing_runtime, preflight_only=opts.preflight_only)
+    if opts.desk_port is not None and (
+        not 1024 <= opts.desk_port <= 65535 or opts.preflight_only or opts.test_missing_runtime
+    ):
+        parser.error("--desk-port requires port 1024-65535 and cannot be combined with preflight or negative-control modes")
+
+    def interactive_desk(adapter, root):
+        web.serve(opts.desk_port, root / "desk", model_adapter=adapter)
+
+    try:
+        main(opts.kit.resolve(strict=True), exercise=interactive_desk if opts.desk_port is not None else None,
+             app_local_vc=opts.app_local_vc, verify_sandbox=opts.verify_sandbox,
+             test_missing_runtime=opts.test_missing_runtime, preflight_only=opts.preflight_only)
+    except (OSError, ValueError, RuntimeError) as exc:
+        parser.exit(2, f"CPU Desk did not start or complete: {exc}\n")

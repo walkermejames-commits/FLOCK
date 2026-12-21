@@ -1,10 +1,16 @@
 param(
     [ValidateRange(1024, 65535)]
-    [int]$Port = 8765
+    [int]$Port = 8765,
+    [ValidateNotNullOrEmpty()]
+    [string]$CpuKit
 )
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+
+if ($PSBoundParameters.ContainsKey('CpuKit')) {
+    $cpuKitPath = (Resolve-Path -LiteralPath $CpuKit).ProviderPath
+}
 
 Push-Location $repoRoot
 try {
@@ -18,11 +24,17 @@ try {
         throw "Flock requires Python 3.11 or newer; py -3 selected $version."
     }
 
-    Write-Host "Starting Flock on http://127.0.0.1:$Port/"
-    Write-Host 'Keep this terminal open. Use the one-session code printed below to sign in.'
-    & py -3 -m flock_app desk --port $Port
+    if ($PSBoundParameters.ContainsKey('CpuKit')) {
+        Write-Host 'Checking the pinned local CPU kit. This test session uses temporary data and no cloud fallback.'
+        & py -3 -m validate_desk_cpu --desk-port $Port -- $cpuKitPath
+    }
+    else {
+        Write-Host "Starting Flock on http://127.0.0.1:$Port/"
+        Write-Host 'Keep this terminal open. Use the one-session code printed below to sign in.'
+        & py -3 -m flock_app desk --port $Port
+    }
     if ($LASTEXITCODE -ne 0) {
-        throw "Flock stopped with exit code $LASTEXITCODE. Check whether port $Port is already in use."
+        throw "Flock stopped with exit code $LASTEXITCODE. See the error above."
     }
 }
 finally {

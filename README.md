@@ -107,3 +107,16 @@ To prepare an explicitly selected tailnet hostname, pass `--tailscale-host your-
 ## Seed
 
 `flock.py` is the supplied experimental text-only seed. It remains separate and runnable; its database is separate from the production package. Do not use it for private writing.
+
+### Windows pinned CPU test session
+
+From the source folder, run:
+
+    .\Start-Flock.ps1 -CpuKit 'C:/path/to/approved-kit'
+
+Use the localhost URL and one-session code shown in the terminal, then select
+qwen3-1.7b-cpu in Desk. The kit must already contain the pinned CPU runtime
+archive and model listed in FLOCK-Desk-CPU-QA-v0.2.md. Nothing is downloaded.
+This is a loopback-only test session with disposable Desk data, no cloud
+fallback, and no saved changes to your normal Desk. Press Ctrl+C to stop it.
+Without -CpuKit, the Windows launcher behaves as before.
