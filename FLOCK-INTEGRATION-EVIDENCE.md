@@ -24,7 +24,7 @@ Fresh run: 108 Python tests passed; JavaScript syntax and synthetic renderer beh
 
 ## Release gates left open
 
-- Record an independently verified clean Windows/Sandbox run using the pinned runtime/model, with networking disabled in the guest before first start, a known-answer real CPU result, and restart/recovery evidence. A separate test targeting a pre-integration commit must be labelled with its commit and cannot certify this branch by itself.
+- The pinned-runtime clean Windows guest and authenticated Desk API passed at exact predecessor 37ae0bd (see below). The full authenticated browser job flow and restart/recovery of a real job remain open. This guest run does not certify later commits.
 - Verify the actual Playground UI and native device/assistive interaction. A Node DOM double is not a browser/device test.
 - Keep the live Tower/global GPU-admission and any provider/carrier/voice adapters off. Prove the real admission path separately.
 - Keep Lake's physical remote worker and exactly-once settlement evidence separate. FLOCK integration commits do not change Lake or verify settlement.
@@ -43,3 +43,21 @@ Frankl's 29c9605d5fc1f6cd317022e89291c4c356f56849 contributes four files under p
 To repeat the rehearsal test, point NODE_PATH to a verified existing Playwright installation and run node playground/test.cjs with Edge installed. The test creates a fresh offline browser context.
 
 Dazzle re-ran the standalone offline Edge Playwright journey: PASS. The existing Desk Node renderer regression passed. The complete Python 3.12 suite then passed 108/108 (exit 0). No inference or provider was called by the standalone rehearsal.
+
+## Fresh Windows guest acceptance: integrated predecessor 37ae0bd
+
+**PASS for clean guest and authenticated Desk API.** Exact source commit: 37ae0bdf50f1e16c80d7ed44299536217b7e36a1. Dazzle Windows Sandbox, Windows build 22621 and Python 3.11.9, ran 22 December 2026 from 02:08:28.032390 to 02:09:34.344617 UTC. Networking and vGPU were disabled; there was no default route. The missing VC prerequisite was refused before the signed Microsoft x64 Visual C++ prerequisite was installed inside the guest only (exit 0).
+
+- 108/108 Python tests passed; authenticated Desk HTTP generated the actual answer **4** using the pinned Qwen3-1.7B CPU route.
+- Five refusal controls passed, including wrong model and stopped local runtime (HTTP 503), without assuming or enabling another route.
+- Built-in guest Edge rendered the genuine initial access screen. A screenshot of that blank code field was visually inspected; it is not a screenshot of a completed job. The authenticated browser job journey and full restart/recovery remain untested in this guest run.
+- The standalone rehearsal added at b136f46 was independently exercised in offline Edge on the Dazzle host. It and these evidence notes were absent from the guest's tested 37ae0bd source. The first 4840e56 guest result above remains separate.
+
+Input SHA-256:
+
+| Input | SHA-256 |
+|---|---|
+| Source ZIP at 37ae0bd | 85459e7ec43c2279f2a74819ee2626140081b316a55d4f781e1182cb561ff479 |
+| Pinned model | d2387ca2dbfee2ffabce7120d3770dadca0b293052bc2f0e138fdc940d9bc7b5 |
+| Pinned runtime archive | cf5598ee5e3a2fcd4af29771c1c87f5ecb9f7f1ea46f8dfcb5a67cf2478eb507 |
+| Signed VC installer | 7aca0477c32519e54d888102ecf02495c8c05f83d61858a73bf75958ddc29835 |
