@@ -30,3 +30,16 @@ Fresh run: 108 Python tests passed; JavaScript syntax and synthetic renderer beh
 - Keep Lake's physical remote worker and exactly-once settlement evidence separate. FLOCK integration commits do not change Lake or verify settlement.
 
 Historical transfer provenance: Frankl's 19 December manifest listed a source archive at 061c45d8, Windows llama.cpp b13397 CPU runtime and Qwen3 1.7B model, but no offline Python installer at that point. That older transfer proves staging only, and Dazzle physical-host inference does not prove isolated guest inference. The command py -3.12 -B -m unittest -q completed with exit 0, status OK, and 108 tests on the integration tree; 108 is the expected count before future test additions.
+
+## Standalone rehearsal and baseline guest evidence
+
+Frankl's 29c9605d5fc1f6cd317022e89291c4c356f56849 contributes four files under playground/. This static, offline Edge rehearsal is a separate interface from the Desk's simulated and pinned-CPU Playground routes. It is not a model, verified identity or consent mechanism, or production adjudication tool. Use only synthetic inputs in an isolated browser profile. No Frankl histories, collected artifacts, screenshots, or browser data are in this patch.
+
+| Feature | Source | Implementation | Evidence and scope |
+|---|---|---|---|
+| Separate Playground rehearsal | Frankl 29c9605 | Static local page and synthetic offline browser journey | Original Frankl offline Edge run: ten drafts, invention/audition, promotion, seats, rejected bids, dissent, Stop, evidence removal and third-incident quarantine. Dazzle run is separate. No real inference. |
+| Earlier exact clean Windows guest | 4840e56b651cbcf8b5ce102db91978aa8f375081 | Signed x64 Microsoft VC prerequisite inside the isolated Dazzle guest; pinned CPU Desk route | 102/102 tests; missing prerequisite refused before signed guest-only install; networking and vGPU disabled; authenticated Desk API returned actual Qwen answer 4; five negative controls passed. No browser or restart in this run. This earlier commit does not certify any successor. |
+
+To repeat the rehearsal test, point NODE_PATH to a verified existing Playwright installation and run node playground/test.cjs with Edge installed. The test creates a fresh offline browser context.
+
+Dazzle re-ran the standalone offline Edge Playwright journey: PASS. The existing Desk Node renderer regression passed. The complete Python 3.12 suite then passed 108/108 (exit 0). No inference or provider was called by the standalone rehearsal.
