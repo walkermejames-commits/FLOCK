@@ -124,3 +124,6 @@ fallback, and no saved changes to your normal Desk. Press Ctrl+C to stop it.
 Without -CpuKit, the Windows launcher behaves as before.
 
 In the optional Windows CPU test session, Playground also runs a fixed release-evidence exercise on the pinned local CPU model. Its answer is shown separately from the simulation; a fixed answer key flags incorrect results. It cannot release anything or run tools.
+
+### Integration review
+See [FLOCK integration evidence](FLOCK-INTEGRATION-EVIDENCE.md) for verified checks and open release gates.

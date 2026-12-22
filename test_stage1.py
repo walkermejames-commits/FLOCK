@@ -1015,6 +1015,7 @@ class Stage5DeskTests(unittest.TestCase):
             self.assertIn(marker, html)
         status, _, js = self.call("GET", "/app.js")
         self.assertEqual(status, 200)
+        js = js.replace(b"\r\n", b"\n")
         handler = js.split(b'document.querySelector("#playground-run").addEventListener', 1)[1].split(b'resetPlayground();\n  for', 1)[0]
         self.assertIn(b"Evidence A: package opens", js)
         self.assertIn(b'id="playground-cpu-run" type="button" hidden disabled', html)
